@@ -44,7 +44,8 @@ static size_t write_callback(void *data, size_t size, size_t nmemb, void *userp)
         return 0;
     if (ctx->buf->len + total > (size_t)512 * 1024 * 1024)
         return 0;
-    buf_add(ctx->buf, data, total);
+    if (buf_add(ctx->buf, data, total) != 0)   /* T-48 */
+        return 0;
     return total;
 }
 
@@ -84,9 +85,27 @@ static int check_port(int port)
     struct timeval tv = {2, 0};
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
                &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+               &tv, sizeof(tv));
 
     int ok = (connect(s, (struct sockaddr *)&addr,
                       sizeof(addr)) == 0);
+
+    /* T-32 (interim): any TCP listener used to
+       count as Tor.  Require a SOCKS5 "no auth"
+       answer (05 00) to the greeting 05 01 00.
+       A squatter can still speak SOCKS5; the real
+       fix (authenticating our tor) is pending. */
+    if (ok) {
+        static const unsigned char greet[3] =
+            { 0x05, 0x01, 0x00 };
+        unsigned char resp[2] = { 0, 0 };
+        ok = send(s, greet, sizeof(greet),
+                  MSG_NOSIGNAL) == (ssize_t)sizeof(greet) &&
+             recv(s, resp, sizeof(resp),
+                  MSG_WAITALL) == (ssize_t)sizeof(resp) &&
+             resp[0] == 0x05 && resp[1] == 0x00;
+    }
     close(s);
     return ok;
 }
@@ -116,11 +135,23 @@ static int find_tor_socks_port(char *proxy_out,
    CONFIGURE CURL WITH PROXY
    ──────────────────────────────────────────────────────────── */
 
+/* T-22: libcurl otherwise applies the environment's
+   no_proxy/NO_PROXY even when CURLOPT_PROXY is set, so a
+   server-chosen host matching it would bypass Tor.  Only
+   plain HTTP is ever used. */
+static void curl_harden(CURL *c)
+{
+    curl_easy_setopt(c, CURLOPT_NOPROXY, "");
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http");
+}
+
 static int setup_curl_proxy(CURL *c,
                             const char *addr,
                             int log_target)
 {
     int onion = is_onion_address(addr);
+
+    curl_harden(c);
 
     char proxy[256];
     int port = find_tor_socks_port(proxy,
@@ -345,6 +376,16 @@ static void *upload_thread(void *arg)
             }
         }
 
+        /* T-20: never let sub-server traffic go
+           direct while the main connection is
+           going through Tor (non-.onion server,
+           or the pool came up empty) */
+        if (num_pool_proxies == 0 && mp) {
+            for (int k = 0; k < 4; k++)
+                pool_proxies[k] = mp;
+            num_pool_proxies = 4;
+        }
+
         /* Step 3: Parse payload header to
            find chunk boundaries */
 
@@ -544,6 +585,7 @@ static void *upload_thread(void *arg)
             goto parallel_fail;
         }
 
+        curl_harden(mc);
         if (mp)
             curl_easy_setopt(mc,
                 CURLOPT_PROXY, mp);
@@ -804,10 +846,15 @@ static void *download_thread(void *arg)
 
     Buf req_body;
     buf_init(&req_body);
-    buf_add(&req_body, file_id, FILE_ID_HEX_LEN);
-    buf_add(&req_body, "\0", 1);
-    buf_add(&req_body, password,
-            strlen(password));
+    if (buf_add(&req_body, file_id,       /* T-48 */
+                FILE_ID_HEX_LEN) != 0 ||
+        buf_add(&req_body, "\0", 1) != 0 ||
+        buf_add(&req_body, password,
+                strlen(password)) != 0) {
+        gui_post_log(LOG_RECV,
+            "Out of memory building request");
+        goto done;
+    }
 
     /* ═════════════════════════════════════════════
        PARALLEL DOWNLOAD ATTEMPT
@@ -906,6 +953,16 @@ static void *download_thread(void *arg)
             }
         }
 
+        /* T-20: never let sub-server traffic go
+           direct while the main connection is
+           going through Tor (non-.onion server,
+           or the pool came up empty) */
+        if (num_pool_proxies == 0 && mp) {
+            for (int k = 0; k < 4; k++)
+                pool_proxies[k] = mp;
+            num_pool_proxies = 4;
+        }
+
         /* Step 3: Get metadata from server
            
            Try multiple endpoint names because
@@ -942,6 +999,7 @@ static void *download_thread(void *arg)
             CURL *mc = curl_easy_init();
             if (!mc) continue;
 
+            curl_harden(mc);
             if (mp)
                 curl_easy_setopt(mc,
                     CURLOPT_PROXY, mp);
@@ -1065,8 +1123,12 @@ static void *download_thread(void *arg)
         #undef XSKIP
         #undef XREAD32
 
+        /* T-10: same bound the parser uses
+           (protocol.c rejects > MAX_CHUNKS).
+           Memory is bounded per chunk and in
+           total inside parallel.c. */
         if (!xok || chunk_count == 0 ||
-            chunk_count > 100000) {
+            chunk_count > MAX_CHUNKS) {
             gui_post_log(LOG_RECV,
                 "Metadata parse failed "
                 "(ok=%d, chunks=%u)",
@@ -1091,21 +1153,29 @@ static void *download_thread(void *arg)
         uint32_t *chunk_sizes =
             calloc(chunk_count,
                    sizeof(uint32_t));
+        if (!chunk_sizes) {             /* T-48 */
+            buf_free(&meta_resp);
+            goto parallel_dl_fail;
+        }
 
         /* Start assembled buffer with
            metadata as header */
         Buf assembled;
         buf_init(&assembled);
 
-        /* Pre-allocate: metadata + estimated
-           chunk data */
-        buf_reserve(&assembled,
-            meta_resp.len +
-            (size_t)chunk_count * CHUNK_SIZE);
+        /* T-10: no speculative reserve of
+           chunk_count * CHUNK_SIZE (server-chosen,
+           up to GiBs).  parallel_download_chunks
+           reserves the exact total it received. */
 
-        buf_add(&assembled,
-                meta_resp.data,
-                meta_resp.len);
+        if (buf_add(&assembled,         /* T-48 */
+                    meta_resp.data,
+                    meta_resp.len) != 0) {
+            free(chunk_sizes);
+            buf_free(&assembled);
+            buf_free(&meta_resp);
+            goto parallel_dl_fail;
+        }
 
         int prc = parallel_download_chunks(
             server_addr,
@@ -1178,7 +1248,7 @@ static void *download_thread(void *arg)
             buf_free(&assembled);
             gui_post_log(LOG_RECV,
                 "Parallel chunk download "
-                "failed (%d chunks "
+                "failed (%u chunks "
                 "incomplete)", chunk_count);
         }
 
@@ -1366,17 +1436,47 @@ done:
    PUBLIC API
    ──────────────────────────────────────────────────────────── */
 
+/* T-48: release a launcher's copies when the
+   worker thread could not be started */
+static void free_launch_strs(char *a, char *b,
+                             char *pw)
+{
+    if (pw) {
+        secure_wipe(pw, strlen(pw));
+        free(pw);
+    }
+    free(a);
+    free(b);
+}
+
 void client_upload_file(const char *filepath,
                         const char *server_addr,
                         const char *password)
 {
     UploadArgs *ua   = malloc(sizeof(UploadArgs));
+    if (!ua) {                          /* T-48 */
+        gui_post_log(LOG_SEND,
+            "Upload not started: out of memory");
+        return;
+    }
     ua->filepath     = strdup(filepath);
     ua->server_addr  = strdup(server_addr);
     ua->password     = strdup(password);
 
     pthread_t t;
-    pthread_create(&t, NULL, upload_thread, ua);
+    if (!ua->filepath || !ua->server_addr ||
+        !ua->password ||
+        pthread_create(&t, NULL,
+                       upload_thread, ua) != 0) {
+        free_launch_strs(ua->filepath,
+                         ua->server_addr,
+                         ua->password);
+        free(ua);
+        gui_post_log(LOG_SEND,
+            "Upload not started: out of memory "
+            "or thread limit");
+        return;
+    }
     pthread_detach(t);
 }
 
@@ -1384,12 +1484,41 @@ void client_download_file(const char *server_addr,
                           const char *file_id,
                           const char *password)
 {
+    /* T-30: download_thread always sends
+       FILE_ID_HEX_LEN bytes of the id and puts it
+       in /retrieve/<id>/<n> URLs */
+    if (!file_id ||
+        strlen(file_id) != FILE_ID_HEX_LEN ||
+        strspn(file_id, "0123456789abcdefABCDEF")
+            != FILE_ID_HEX_LEN) {
+        gui_post_log(LOG_RECV,
+            "Invalid file ID (need 64 hex chars)");
+        return;
+    }
+
     DownloadArgs *da = malloc(sizeof(DownloadArgs));
+    if (!da) {                          /* T-48 */
+        gui_post_log(LOG_RECV,
+            "Download not started: out of memory");
+        return;
+    }
     da->server_addr  = strdup(server_addr);
     da->file_id      = strdup(file_id);
     da->password     = strdup(password);
 
     pthread_t t;
-    pthread_create(&t, NULL, download_thread, da);
+    if (!da->server_addr || !da->file_id ||
+        !da->password ||
+        pthread_create(&t, NULL,
+                       download_thread, da) != 0) {
+        free_launch_strs(da->server_addr,
+                         da->file_id,
+                         da->password);
+        free(da);
+        gui_post_log(LOG_RECV,
+            "Download not started: out of memory "
+            "or thread limit");
+        return;
+    }
     pthread_detach(t);
 }

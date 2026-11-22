@@ -39,11 +39,34 @@ void human_size(size_t bytes, char *buf, size_t bufsz)
 void get_timestamp(char *buf, size_t bufsz)
 {
     time_t t = time(NULL);
-    struct tm *tm = localtime(&t);
-    strftime(buf, bufsz, "%H:%M:%S", tm);
+    struct tm tmv;
+    /* localtime_r: localtime's static struct tm is shared by all threads */
+    if (!localtime_r(&t, &tmv)) {
+        snprintf(buf, bufsz, "--:--:--");
+        return;
+    }
+    strftime(buf, bufsz, "%H:%M:%S", &tmv);
 }
 
 /* ── Dynamic buffer ────────────────────────────────────────── */
+
+/* Move the buffer to a new block of nc bytes. Unlike realloc, the old
+ * block is wiped before it is freed (it may hold passwords, keys or
+ * plaintext). Only [0, len) was ever written, so only that is copied
+ * and wiped. */
+static int buf_regrow(Buf *b, size_t nc)
+{
+    unsigned char *t = malloc(nc);
+    if (!t) return -1;
+    if (b->data) {
+        if (b->len) memcpy(t, b->data, b->len);
+        OPENSSL_cleanse(b->data, b->len);
+        free(b->data);
+    }
+    b->data = t;
+    b->cap = nc;
+    return 0;
+}
 
 void buf_init(Buf *b)
 {
@@ -63,34 +86,38 @@ int buf_add(Buf *b, const void *src, size_t n)
                 return -1;
             nc = doubled;
         }
-        unsigned char *t = realloc(b->data, nc);
-        if (!t) return -1;
-        b->data = t;
-        b->cap = nc;
+        if (buf_regrow(b, nc) != 0) return -1;
     }
     memcpy(b->data + b->len, src, n);
     b->len += n;
     return 0;
 }
 
-void buf_u32(Buf *b, uint32_t v)
+/* Return 0 on success, -1 if the value could not be appended (the
+ * buffer is then unchanged). */
+int buf_u32(Buf *b, uint32_t v)
 {
     uint32_t n = htonl(v);
-    buf_add(b, &n, 4);
+    return buf_add(b, &n, 4);
 }
 
-void buf_u64(Buf *b, uint64_t v)
+int buf_u64(Buf *b, uint64_t v)
 {
+    unsigned char be[8];
     uint32_t hi = htonl((uint32_t)(v >> 32));
     uint32_t lo = htonl((uint32_t)(v & 0xFFFFFFFF));
-    buf_add(b, &hi, 4);
-    buf_add(b, &lo, 4);
+    memcpy(be, &hi, 4);
+    memcpy(be + 4, &lo, 4);
+    return buf_add(b, be, 8);   /* one append: never half a field */
 }
 
 void buf_free(Buf *b)
 {
     if (b->data) {
-        OPENSSL_cleanse(b->data, b->cap);
+        /* Wipe only bytes ever written. len never shrinks while a
+         * block is live, so [0, len) is the high-water mark; wiping
+         * cap would commit every page of an untouched reservation. */
+        OPENSSL_cleanse(b->data, b->len);
         free(b->data);
     }
     memset(b, 0, sizeof(*b));
@@ -132,11 +159,8 @@ void buf_reserve(Buf *b, size_t n)
     if (b->cap >= needed)
         return;
 
-    unsigned char *tmp = realloc(b->data, needed);
-    if (tmp) {
-        b->data = tmp;
-        b->cap = needed;
-    }
+    /* On failure the buffer is left as it was (same as realloc). */
+    (void)buf_regrow(b, needed);
 }
 
 /* ── Network byte-order readers ────────────────────────────── */
@@ -173,7 +197,9 @@ int hex_to_bytes(const char *hex, unsigned char *out, size_t outlen)
     if (hlen % 2 != 0 || hlen / 2 > outlen) return -1;
 
     for (size_t i = 0; i < hlen / 2; i++) {
-        char hi = hex[i * 2], lo = hex[i * 2 + 1];
+        /* ctype functions need an unsigned char value (or EOF) */
+        unsigned char hi = (unsigned char)hex[i * 2];
+        unsigned char lo = (unsigned char)hex[i * 2 + 1];
         if (!isxdigit(hi) || !isxdigit(lo)) return -1;
 
         unsigned char bhi = (unsigned char)(isdigit(hi) ? hi - '0' : tolower(hi) - 'a' + 10);
@@ -188,7 +214,11 @@ int hex_to_bytes(const char *hex, unsigned char *out, size_t outlen)
 int mkdir_p(const char *path, mode_t mode)
 {
     char tmp[4096];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     size_t len = strlen(tmp);
 
     if (len > 0 && tmp[len - 1] == '/')
@@ -201,7 +231,31 @@ int mkdir_p(const char *path, mode_t mode)
             *p = '/';
         }
     }
-    return mkdir(tmp, mode);
+    if (mkdir(tmp, mode) == 0)
+        return 0;
+    if (errno != EEXIST)
+        return -1;
+
+    /* Already exists. If it is a real directory (not a symlink) owned
+     * by us, remove any permission bits that mode does not grant, so a
+     * pre-existing 0755 data dir is tightened to 0700. Only ever
+     * removes bits. fd-based, so there is no lstat/chmod race. */
+    int fd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_uid == getuid() &&
+            (st.st_mode & 0777 & ~mode) != 0)
+            (void)fchmod(fd, (st.st_mode & 07000) |
+                             (st.st_mode & 0777 & mode));
+        close(fd);
+        return 0;
+    }
+    /* A symlink to a directory is accepted as is (never chmod'ed) */
+    struct stat st;
+    if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode))
+        return 0;
+    errno = EEXIST;
+    return -1;
 }
 
 int file_exists(const char *path)

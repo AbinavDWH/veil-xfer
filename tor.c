@@ -17,18 +17,20 @@
  */
 
 #include "tor.h"
+#include "gui_helpers.h"
 
 #include <sys/socket.h>
 #include <netinet/in.h>
 
-/* Forward declaration */
-void gui_post_log(int target, const char *fmt, ...);
-
-/* ── Check if a SOCKS5 port is reachable ───────────────────── */
+/* ── Check that a port speaks SOCKS5 (no-auth) ──────────────
+   A bare connect() accepted any listener (e.g. Tor's
+   ControlPort, or another local user's socket).  Require the
+   SOCKS5 "no authentication" reply 05 00.  This only raises the
+   bar: it does not prove the listener is Tor (T-32). */
 
 static int check_socks_port(int port)
 {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (s < 0) return 0;
 
     struct sockaddr_in addr;
@@ -37,12 +39,26 @@ static int check_socks_port(int port)
     addr.sin_port        = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    /* Longer timeout — Tor can be slow to respond */
-    struct timeval tv = {3, 0};
+    /* A local Tor answers the greeting from its event loop
+       (no network round trip), so 500 ms is ample. Probes
+       run on the main thread at startup: a silent listener
+       must not stall the UI (9 ports x 3 s before, N-6). */
+    struct timeval tv = {0, 500000};
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    int ok = (connect(s, (struct sockaddr *)&addr,
-                      sizeof(addr)) == 0);
+    int ok = 0;
+    if (connect(s, (struct sockaddr *)&addr,
+                sizeof(addr)) == 0) {
+        static const unsigned char greet[3] = {0x05, 0x01, 0x00};
+        unsigned char resp[2] = {0, 0};
+        if (send(s, greet, sizeof(greet), MSG_NOSIGNAL) ==
+                (ssize_t)sizeof(greet) &&
+            recv(s, resp, sizeof(resp), MSG_WAITALL) ==
+                (ssize_t)sizeof(resp) &&
+            resp[0] == 0x05 && resp[1] == 0x00)
+            ok = 1;
+    }
     close(s);
     return ok;
 }
@@ -51,60 +67,49 @@ static int check_socks_port(int port)
 
 void tor_init_circuits(void)
 {
-    pthread_mutex_lock(&app.circuit_mutex);
-    app.num_circuits = 0;
-
-    /* All known Tor SOCKS ports */
-    int ports[] = {
+    /* Known Tor SOCKS ports.  9051 (Tor's default ControlPort)
+       and 9040 (TransPort) are not SOCKS and were removed. */
+    static const int ports[] = {
         9050,   /* Tor daemon default */
         9150,   /* Tor Browser default */
-        9051,   /* Additional instances */
-        9052,
+        9052,   /* Additional instances */
         9053,
         9054,
         9055,
         9056,
         9057,
         9058,
-        9040,   /* TransPort */
         0       /* sentinel */
     };
 
+    /* Probe without holding circuit_mutex (each probe may take
+       up to a few seconds), then publish the result under it. */
+    int found[MAX_TOR_CIRCUITS];
+    int nfound = 0;
     for (int i = 0; ports[i] != 0 &&
-                     app.num_circuits < MAX_TOR_CIRCUITS; i++) {
-        if (check_socks_port(ports[i])) {
-            TorCircuit *tc = &app.circuits[app.num_circuits];
-            tc->port   = ports[i];
-            tc->active = 1;
-            snprintf(tc->proxy, sizeof(tc->proxy),
-                     "socks5h://127.0.0.1:%d", ports[i]);
-            app.num_circuits++;
-        }
+                     nfound < MAX_TOR_CIRCUITS; i++) {
+        if (check_socks_port(ports[i]))
+            found[nfound++] = ports[i];
+    }
+
+    pthread_mutex_lock(&app.circuit_mutex);
+    app.num_circuits = 0;
+    for (int i = 0; i < nfound; i++) {
+        TorCircuit *tc = &app.circuits[app.num_circuits];
+        tc->port   = found[i];
+        tc->active = 1;
+        snprintf(tc->proxy, sizeof(tc->proxy),
+                 "socks5h://127.0.0.1:%d", found[i]);
+        app.num_circuits++;
     }
 
     app.next_circuit = 0;
     pthread_mutex_unlock(&app.circuit_mutex);
 }
 
-/* ── Round-robin proxy selection ───────────────────────────── */
-
-const char *tor_get_next_proxy(void)
-{
-    pthread_mutex_lock(&app.circuit_mutex);
-
-    if (app.num_circuits == 0) {
-        pthread_mutex_unlock(&app.circuit_mutex);
-        /* Return default — caller should verify it works */
-        return "socks5h://127.0.0.1:9050";
-    }
-
-    const char *p = app.circuits[app.next_circuit].proxy;
-    app.next_circuit =
-        (app.next_circuit + 1) % app.num_circuits;
-
-    pthread_mutex_unlock(&app.circuit_mutex);
-    return p;
-}
+/* tor_get_next_proxy() was removed (T-32): it had no callers,
+   fell back to an unverified 9050, and returned a pointer into
+   app.circuits[] after dropping the lock. */
 
 int tor_active_count(void)
 {

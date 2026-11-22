@@ -24,12 +24,13 @@
 #include <curl/curl.h>
 #include <pthread.h>
 #include <errno.h>
+#include <sys/syscall.h>
 
 /* ──────────────────────────────────────────────────────────────
  * CONFIGURATION
  * ────────────────────────────────────────────────────────────── */
 
-#define STORE_BATCH_SIZE       8   /* parallel disk/net writes */
+#define STORE_BATCH_SIZE       64  /* parallel disk/net writes */
 #define STORE_CURL_TIMEOUT     15  /* seconds per chunk store  */
 #define STORE_CURL_CONNECT     5
 #define RETRIEVE_CURL_TIMEOUT  20
@@ -39,21 +40,59 @@
 #define MHD_THREAD_POOL_SIZE   4   /* threads per sub-server   */
 #define MHD_CONN_LIMIT         64
 #define STREAM_WRITE_THRESHOLD 0   /* 0 = always stream        */
+#define SUB_MAX_CHUNK_BYTES    ((size_t)64 * 1024 * 1024)
 
 
 
+/* A file_id is exactly FILE_ID_HEX_LEN lower-case
+   hex digits (SHA-256 via bytes_to_hex). Shorter or
+   upper-case ids would alias the same on-disk
+   chunk_store/<first 16> directory (T-08). */
 static int validate_file_id(const char *fid)
 {
+    if (!fid) return -1;
     size_t len = strlen(fid);
-    if (len == 0 || len > FILE_ID_HEX_LEN)
+    if (len != FILE_ID_HEX_LEN)
         return -1;
     for (size_t i = 0; i < len; i++) {
         char c = fid[i];
         if (!((c >= '0' && c <= '9') ||
-              (c >= 'a' && c <= 'f') ||
-              (c >= 'A' && c <= 'F')))
+              (c >= 'a' && c <= 'f')))
             return -1;
     }
+    return 0;
+}
+
+/* Parse "<prefix><file_id>/<idx>" strictly: 64-hex
+   id, decimal idx with no sign, space or trailing
+   junk, idx <= 999999. Returns 0 on success. */
+static int parse_chunk_url(const char *url,
+                           const char *prefix,
+                           char *fid, size_t fidsz,
+                           uint32_t *cidx)
+{
+    size_t plen = strlen(prefix);
+    if (fidsz < FILE_ID_HEX_LEN + 1 ||
+        strncmp(url, prefix, plen) != 0)
+        return -1;
+    const char *p = url + plen;
+    const char *slash = strchr(p, '/');
+    if (!slash || (size_t)(slash - p) != FILE_ID_HEX_LEN)
+        return -1;
+    memcpy(fid, p, FILE_ID_HEX_LEN);
+    fid[FILE_ID_HEX_LEN] = '\0';
+    if (validate_file_id(fid) != 0)
+        return -1;
+
+    const char *num = slash + 1;
+    if (*num < '0' || *num > '9')
+        return -1;
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(num, &end, 10);
+    if (errno != 0 || *end != '\0' || v > 999999)
+        return -1;
+    *cidx = (uint32_t)v;
     return 0;
 }
 
@@ -72,53 +111,44 @@ void storage_init(void)
     mkdir_p(META_DIR, 0700);
     mkdir_p(OUTPUT_DIR, 0700);
 
-    pthread_mutex_init(&app.subserver_mutex, NULL);
-    pthread_mutex_init(&app.stored_mutex, NULL);
+    /* subserver_mutex / stored_mutex are initialised
+       once in main() before the first storage_init().
+       Re-initialising them here (this also runs on
+       every server_start) is UB while they are in use
+       by sub-server or sub_tor threads (T-43). */
 
+    /* Sub-server array is allocated once at its
+       maximum size and never reallocated: sub_tor.c
+       and others keep SubServer pointers across
+       mutex releases (T-28). */
     if (!app.sub_servers) {
-        app.sub_servers_cap = 64;
         app.sub_servers = calloc(
-            (size_t)app.sub_servers_cap,
+            (size_t)MAX_SUB_SERVERS,
             sizeof(SubServer));
+        app.sub_servers_cap =
+            app.sub_servers ? MAX_SUB_SERVERS : 0;
         app.num_sub_servers = 0;
     }
 
     if (!app.stored_files) {
-        app.stored_files_cap = 64;
         app.stored_files = calloc(
-            (size_t)app.stored_files_cap,
-            sizeof(StoredFileMeta));
+            64, sizeof(StoredFileMeta));
+        app.stored_files_cap =
+            app.stored_files ? 64 : 0;
         app.stored_file_count = 0;
     }
 }
 
 /* ── Grow sub-server array if needed ─────────── */
 
+/* Never reallocates (preallocated in storage_init),
+   so &app.sub_servers[i] stays valid. */
 static int ensure_subserver_capacity(void)
 {
-    if (app.num_sub_servers < app.sub_servers_cap)
+    if (app.sub_servers &&
+        app.num_sub_servers < app.sub_servers_cap)
         return 0;
-
-    int new_cap = app.sub_servers_cap * 2;
-    if (new_cap > MAX_SUB_SERVERS)
-        new_cap = MAX_SUB_SERVERS;
-
-    if (app.num_sub_servers >= new_cap)
-        return -1;
-
-    SubServer *new_arr = realloc(
-        app.sub_servers,
-        (size_t)new_cap * sizeof(SubServer));
-
-    if (!new_arr) return -1;
-
-    memset(&new_arr[app.sub_servers_cap], 0,
-           (size_t)(new_cap - app.sub_servers_cap)
-           * sizeof(SubServer));
-
-    app.sub_servers = new_arr;
-    app.sub_servers_cap = new_cap;
-    return 0;
+    return -1;
 }
 
  int ensure_stored_capacity(void)
@@ -192,7 +222,9 @@ static size_t curl_write_buf(void *data,
     size_t total = size * nmemb;
     if (ctx->buf->len + total > (size_t)64 * 1024 * 1024)
         return 0;
-    buf_add(ctx->buf, data, total);
+    /* OOM must abort the transfer, not truncate it */
+    if (buf_add(ctx->buf, data, total) != 0)
+        return 0;
     return total;
 }
 
@@ -265,6 +297,11 @@ int storage_store_chunk(const char *file_id,
 {
     int sub_idx = -1;
 
+    /* -1 means "stored locally" here, so an
+       invalid id is reported as failure (-2) */
+    if (validate_file_id(file_id) != 0)
+        return -2;
+
     pthread_mutex_lock(&app.subserver_mutex);
     int n_servers = app.num_sub_servers;
     pthread_mutex_unlock(&app.subserver_mutex);
@@ -310,6 +347,12 @@ int storage_store_chunk(const char *file_id,
 
                 curl_easy_setopt(c,
                     CURLOPT_URL, url);
+                /* Multi-threaded process; plain http
+                   to sub-servers only (M2 I-3) */
+                curl_easy_setopt(c,
+                    CURLOPT_NOSIGNAL, 1L);
+                curl_easy_setopt(c,
+                    CURLOPT_PROTOCOLS_STR, "http");
                 curl_easy_setopt(c,
                     CURLOPT_POST, 1L);
                 curl_easy_setopt(c,
@@ -339,8 +382,11 @@ int storage_store_chunk(const char *file_id,
                 curl_slist_free_all(hdr);
                 curl_easy_cleanup(c);
 
+                /* 409: sub-server already holds this
+                   chunk (same file_id = same data) */
                 if (res == CURLE_OK &&
-                    http_code == 200) {
+                    (http_code == 200 ||
+                     http_code == 409)) {
 
                     pthread_mutex_lock(
                         &app.subserver_mutex);
@@ -382,23 +428,25 @@ int storage_store_chunk(const char *file_id,
     chunk_file_path(path, sizeof(path),
                     file_id, chunk_idx);
 
+    /* -2 = failure (callers count < -1 as failed);
+       -1 = stored locally */
     FILE *fp = fopen(path, "wb");
     if (!fp) {
         gui_post_log(log_target,
             "Local chunk write failed: %s",
             strerror(errno));
-        return -1;
+        return -2;
     }
 
     size_t written = fwrite(data, 1, len, fp);
-    fclose(fp);
+    int close_rc = fclose(fp);
 
-    if (written != len) {
+    if (written != len || close_rc != 0) {
         gui_post_log(log_target,
             "Partial write: %zu/%zu bytes",
             written, len);
         unlink(path);
-        return -1;
+        return -2;
     }
 
     return -1; /* -1 = stored locally */
@@ -453,6 +501,7 @@ int storage_store_chunks_parallel(
 
         pthread_t threads[STORE_BATCH_SIZE];
         ChunkStoreJob jobs[STORE_BATCH_SIZE];
+        int started[STORE_BATCH_SIZE] = {0};
 
         /* Launch batch */
         for (int j = 0; j < batch_n; j++) {
@@ -466,13 +515,20 @@ int storage_store_chunks_parallel(
                 .result     = -1,
             };
 
-            pthread_create(&threads[j], NULL,
-                store_chunk_worker, &jobs[j]);
+            /* On EAGAIN etc. run the job inline:
+               never join an unstarted handle, never
+               report a job that did not run */
+            started[j] = (pthread_create(&threads[j],
+                NULL, store_chunk_worker,
+                &jobs[j]) == 0);
+            if (!started[j])
+                store_chunk_worker(&jobs[j]);
         }
 
         /* Wait for batch */
         for (int j = 0; j < batch_n; j++) {
-            pthread_join(threads[j], NULL);
+            if (started[j])
+                pthread_join(threads[j], NULL);
 
             int ci = base + j;
             chunk_locations_out[ci] =
@@ -521,6 +577,9 @@ int storage_retrieve_chunk(const char *file_id,
                            Buf *out,
                            int log_target)
 {
+    if (validate_file_id(file_id) != 0)
+        return -1;
+
     /* ── Strategy 1: Deterministic routing ──── */
     pthread_mutex_lock(&app.subserver_mutex);
     int n_servers = app.num_sub_servers;
@@ -592,6 +651,12 @@ int storage_retrieve_chunk(const char *file_id,
 
             curl_easy_setopt(c,
                 CURLOPT_URL, url);
+            /* Multi-threaded process; plain http
+               to sub-servers only (M2 I-3) */
+            curl_easy_setopt(c,
+                CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(c,
+                CURLOPT_PROTOCOLS_STR, "http");
             curl_easy_setopt(c,
                 CURLOPT_WRITEFUNCTION,
                 curl_write_buf);
@@ -634,6 +699,13 @@ int storage_retrieve_chunk(const char *file_id,
     }
 
     /* ── Strategy 3: Local fallback ──────────── */
+    /* Drop whatever a failed remote attempt left
+       (404 body, partial 200) */
+    if (out->len > 0) {
+        buf_free(out);
+        buf_init(out);
+    }
+
     char path[4096];
     chunk_file_path(path, sizeof(path),
                     file_id, chunk_idx);
@@ -669,45 +741,66 @@ int storage_retrieve_chunk(const char *file_id,
         return -1;
     }
 
-    buf_add(out, buf, (size_t)sz);
+    int add_rc = buf_add(out, buf, (size_t)sz);
     free(buf);
-    return 0;
+    return (add_rc == 0) ? 0 : -1;
 }
 
 /* ──────────────────────────────────────────────────────────────
  * METADATA PERSISTENCE
  * ────────────────────────────────────────────────────────────── */
 
+static unsigned long meta_tmp_seq;
+
 int storage_save_meta(const StoredFileMeta *meta,
                       int log_target)
 {
+    if (validate_file_id(meta->file_id) != 0)
+        return -1;
+
     char path[4096];
     meta_file_path(path, sizeof(path),
                    meta->file_id);
     mkdir_p(META_DIR, 0700);
 
-    /* Write to temp file first, then rename
-       for crash safety */
+    /* Write to a unique private temp file first,
+       then rename for crash safety */
     char tmp_path[4096];
-    snprintf(tmp_path, sizeof(tmp_path),
-             "%s.tmp", path);
+    int tn = snprintf(tmp_path, sizeof(tmp_path),
+             "%s.%d.%lu.tmp", path, (int)getpid(),
+             __atomic_fetch_add(&meta_tmp_seq, 1,
+                                __ATOMIC_RELAXED));
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path))
+        return -1;
 
-    FILE *fp = fopen(tmp_path, "wb");
+    int fd = open(tmp_path,
+        O_WRONLY | O_CREAT | O_EXCL |
+        O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *fp = (fd >= 0) ? fdopen(fd, "wb") : NULL;
     if (!fp) {
+        int err = errno;
+        if (fd >= 0) {
+            close(fd);
+            unlink(tmp_path);
+        }
         gui_post_log(log_target,
             "Cannot save meta: %s",
-            strerror(errno));
+            strerror(err));
         return -1;
     }
 
-    size_t nw = fwrite(meta,
-        sizeof(StoredFileMeta), 1, fp);
-    fflush(fp);
-    fsync(fileno(fp));
-    fclose(fp);
+    /* Buffered fwrite can "succeed" on ENOSPC;
+       check every step before the rename */
+    int ok = (fwrite(meta,
+        sizeof(StoredFileMeta), 1, fp) == 1);
+    if (fflush(fp) != 0) ok = 0;
+    if (fsync(fileno(fp)) != 0) ok = 0;
+    if (fclose(fp) != 0) ok = 0;
 
-    if (nw != 1) {
+    if (!ok) {
         unlink(tmp_path);
+        gui_post_log(log_target,
+            "Cannot save meta: write failed");
         return -1;
     }
 
@@ -722,6 +815,9 @@ int storage_save_meta(const StoredFileMeta *meta,
 int storage_load_meta(const char *file_id,
                       StoredFileMeta *meta_out)
 {
+    if (validate_file_id(file_id) != 0)
+        return -1;
+
     char path[4096];
     meta_file_path(path, sizeof(path), file_id);
 
@@ -744,9 +840,17 @@ int storage_load_all_meta(int log_target)
 
     pthread_mutex_lock(&app.stored_mutex);
 
-    while ((e = readdir(d)) != NULL &&
-           app.stored_file_count <
-               MAX_STORED_FILES) {
+    /* Reload from disk: every in-memory entry was
+       persisted by storage_save_meta, so start
+       from zero instead of re-appending (dups). */
+    app.stored_file_count = 0;
+
+    while ((e = readdir(d)) != NULL) {
+        /* Never write past the allocated array */
+        if (app.stored_file_count >= MAX_STORED_FILES ||
+            ensure_stored_capacity() != 0)
+            break;
+
         if (e->d_name[0] == '.') continue;
 
         size_t nlen = strlen(e->d_name);
@@ -773,8 +877,21 @@ int storage_load_all_meta(int log_target)
             meta->original_name[sizeof(meta->original_name) - 1] = '\0';
             meta->file_id[FILE_ID_HEX_LEN] = '\0';
 
-            for (char *x = meta->original_name; *x; x++)
-                if (*x == '/' || *x == '\\') *x = '_';
+            /* Slot is reused by the next entry */
+            if (validate_file_id(meta->file_id) != 0)
+                continue;
+
+            /* Same rules as the upload paths (T-19):
+               no separators, control bytes or a
+               leading dot */
+            for (char *x = meta->original_name; *x; x++) {
+                unsigned char ch = (unsigned char)*x;
+                if (ch == '/' || ch == '\\' ||
+                    ch < 0x20 || ch == 0x7f)
+                    *x = '_';
+            }
+            if (meta->original_name[0] == '.')
+                meta->original_name[0] = '_';
 
             if (meta->chunk_count > MAX_CHUNKS)
                 meta->chunk_count = 0;
@@ -804,6 +921,9 @@ int storage_load_all_meta(int log_target)
 int storage_delete_file(const char *file_id,
                         int log_target)
 {
+    if (validate_file_id(file_id) != 0)
+        return -1;
+
     /* Delete chunks from sub-servers */
     pthread_mutex_lock(&app.stored_mutex);
     StoredFileMeta *meta = NULL;
@@ -889,8 +1009,90 @@ typedef struct {
     FILE *fp;          /* direct-to-disk stream    */
     size_t total;      /* bytes written so far     */
     char path[4096];   /* final file path          */
+    char tmp[4096];    /* private temp file; the
+                          chunk is published by
+                          publish_noreplace()
+                          (never replaced)         */
     int error;         /* write error flag         */
 } SubConn;
+
+/* Unique suffix for SubConn temp files */
+static unsigned long store_tmp_seq;
+
+/* renameat2(RENAME_NOREPLACE): glibc wrapper since
+   2.28, else the raw syscall, else ENOSYS */
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || \
+    (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 28))
+#define VX_HAVE_RENAMEAT2_WRAPPER 1
+#else
+#define VX_HAVE_RENAMEAT2_WRAPPER 0
+#endif
+
+static int rename_noreplace(const char *from,
+                            const char *to)
+{
+#if VX_HAVE_RENAMEAT2_WRAPPER
+    return renameat2(AT_FDCWD, from, AT_FDCWD, to,
+                     RENAME_NOREPLACE);
+#elif defined(SYS_renameat2)
+    return (int)syscall(SYS_renameat2,
+        AT_FDCWD, from, AT_FDCWD, to,
+        RENAME_NOREPLACE);
+#else
+    (void)from; (void)to;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+/* Publish tmp as path, never replacing an
+   existing file. renameat2(RENAME_NOREPLACE)
+   first (works without hard links: vfat, exFAT,
+   FUSE); if the kernel or fs lacks it, link().
+   Never a plain rename(). Returns 0 when
+   published (*moved = 1 if tmp no longer exists),
+   -1 with errno set (EEXIST: path exists). */
+static int publish_noreplace(const char *tmp,
+                             const char *path,
+                             int *moved)
+{
+    *moved = 0;
+    if (rename_noreplace(tmp, path) == 0) {
+        *moved = 1;
+        return 0;
+    }
+    if (errno != EINVAL && errno != ENOSYS &&
+        errno != EOPNOTSUPP)
+        return -1;
+    return link(tmp, path);
+}
+
+/* MHD_OPTION_NOTIFY_COMPLETED: frees SubConn when a
+   request ends without the final handler call
+   (client abort, timeout, daemon stop). Every path
+   in subserver_handler that frees sc sets
+   *con_cls = NULL before returning, so this
+   cannot double free. */
+static void subserver_completed(void *cls,
+    struct MHD_Connection *conn, void **con_cls,
+    enum MHD_RequestTerminationCode toe)
+{
+    (void)cls; (void)conn; (void)toe;
+    SubConn *sc = *con_cls;
+    if (!sc) return;
+    if (sc->fp) {
+        fclose(sc->fp);
+        sc->fp = NULL;
+    }
+    /* Only the private temp file, never sc->path */
+    if (sc->tmp[0])
+        unlink(sc->tmp);
+    free(sc);
+    *con_cls = NULL;
+}
 
 enum MHD_Result subserver_handler(
     void *cls, struct MHD_Connection *conn,
@@ -914,6 +1116,7 @@ enum MHD_Result subserver_handler(
             MHD_create_response_from_buffer(
                 4, (void *)pong,
                 MHD_RESPMEM_PERSISTENT);
+        if (!r) return MHD_NO;
         MHD_add_response_header(r,
             "Content-Type", "text/plain");
         MHD_add_response_header(r,
@@ -938,6 +1141,7 @@ enum MHD_Result subserver_handler(
             MHD_create_response_from_buffer(
                 strlen(ok), (void *)ok,
                 MHD_RESPMEM_PERSISTENT);
+        if (!r) return MHD_NO;
         MHD_add_response_header(r,
             "Content-Type", "text/plain");
         enum MHD_Result rv =
@@ -966,17 +1170,43 @@ enum MHD_Result subserver_handler(
             char fid[128] = {0};
             uint32_t cidx = 0;
 
-            if (sscanf(url, "/store/%64[^/]/%u", fid, &cidx) != 2 ||
-                validate_file_id(fid) != 0 ||
-                cidx > 999999) {
+            if (parse_chunk_url(url, "/store/", fid,
+                                sizeof(fid), &cidx) != 0) {
 
                 const char *e = "Bad URL\n";
                 struct MHD_Response *r =
                     MHD_create_response_from_buffer(
                         strlen(e), (void *)e, MHD_RESPMEM_PERSISTENT);
+                if (!r) return MHD_NO;
                 enum MHD_Result rv = MHD_queue_response(conn, 400, r);
                 MHD_destroy_response(r);
                 return rv;
+            }
+
+            /* Refuse oversize bodies up front */
+            const char *clh = MHD_lookup_connection_value(
+                conn, MHD_HEADER_KIND,
+                MHD_HTTP_HEADER_CONTENT_LENGTH);
+            if (clh) {
+                char *cend = NULL;
+                errno = 0;
+                unsigned long long clv =
+                    strtoull(clh, &cend, 10);
+                if (errno == ERANGE ||
+                    (cend != clh &&
+                     clv > (unsigned long long)
+                           SUB_MAX_CHUNK_BYTES)) {
+                    const char *e = "Too large\n";
+                    struct MHD_Response *r =
+                        MHD_create_response_from_buffer(
+                            strlen(e), (void *)e,
+                            MHD_RESPMEM_PERSISTENT);
+                    if (!r) return MHD_NO;
+                    enum MHD_Result rv =
+                        MHD_queue_response(conn, 413, r);
+                    if (r) MHD_destroy_response(r);
+                    return rv;
+                }
             }
 
             char dir[4096];
@@ -984,15 +1214,35 @@ enum MHD_Result subserver_handler(
             mkdir_p(dir, 0700);
 
             SubConn *sc = calloc(1, sizeof(SubConn));
+            if (!sc) return MHD_NO;
             chunk_file_path(sc->path, sizeof(sc->path), fid, cidx);
 
-            sc->fp = fopen(sc->path, "wb");
+            /* Stream into a private temp file. The
+               existing chunk (if any) is never
+               truncated; see the final call. */
+            int fd = -1;
+            int tn = snprintf(sc->tmp, sizeof(sc->tmp),
+                "%s.%d.%lu.part", sc->path, (int)getpid(),
+                __atomic_fetch_add(&store_tmp_seq, 1,
+                                   __ATOMIC_RELAXED));
+            if (tn > 0 && (size_t)tn < sizeof(sc->tmp))
+                fd = open(sc->tmp,
+                    O_WRONLY | O_CREAT | O_EXCL |
+                    O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                sc->fp = fdopen(fd, "wb");
+                if (!sc->fp) {
+                    close(fd);
+                    unlink(sc->tmp);
+                }
+            }
             if (!sc->fp) {
                 free(sc);
                 const char *e = "Cannot create file\n";
                 struct MHD_Response *r =
                     MHD_create_response_from_buffer(
                         strlen(e), (void *)e, MHD_RESPMEM_PERSISTENT);
+                if (!r) return MHD_NO;
                 enum MHD_Result rv = MHD_queue_response(conn, 500, r);
                 MHD_destroy_response(r);
                 return rv;
@@ -1010,8 +1260,17 @@ enum MHD_Result subserver_handler(
            to disk */
         if (*upload_data_size > 0) {
             if (!sc->error && sc->fp) {
-                if (sc->total + *upload_data_size > (size_t)64 * 1024 * 1024) {
+                if (sc->total + *upload_data_size > SUB_MAX_CHUNK_BYTES) {
+                    /* Over the cap: close the connection
+                       now instead of draining an endless
+                       stream. MHD cannot queue a reply
+                       while upload data is being passed
+                       (declared oversize bodies already
+                       got 413 above). sc and the temp
+                       file are freed by
+                       subserver_completed. */
                     sc->error = 1;
+                    return MHD_NO;
                 } else {
                     size_t w = fwrite(
                         upload_data, 1,
@@ -1030,37 +1289,53 @@ enum MHD_Result subserver_handler(
             return MHD_YES;
         }
 
-        /* Final call — close file and respond */
+        /* Final call — close temp file, publish
+           it without overwriting, and respond */
+        int io_ok = 0;
         if (sc->fp) {
-            fflush(sc->fp);
-            fclose(sc->fp);
+            io_ok = (fflush(sc->fp) == 0);
+            if (fclose(sc->fp) != 0)
+                io_ok = 0;
             sc->fp = NULL;
         }
 
-        enum MHD_Result rv;
+        unsigned int status;
+        const char *msg;
+        int moved = 0;
 
-        if (sc->error) {
-            /* Write failed — delete partial */
-            unlink(sc->path);
-
-            const char *e = "Write error\n";
-            struct MHD_Response *r =
-                MHD_create_response_from_buffer(
-                    strlen(e), (void *)e,
-                    MHD_RESPMEM_PERSISTENT);
-            rv = MHD_queue_response(
-                conn, 500, r);
-            MHD_destroy_response(r);
+        if (sc->error || !io_ok) {
+            status = 500; msg = "Write error\n";
+        } else if (sc->total == 0) {
+            status = 400; msg = "Empty body\n";
+        } else if (publish_noreplace(sc->tmp, sc->path,
+                                     &moved) == 0) {
+            status = 200; msg = "OK\n";
+        } else if (errno == EEXIST) {
+            /* First writer wins: same file_id means
+               same payload, existing chunk kept */
+            status = 409; msg = "Chunk exists\n";
         } else {
-            const char *ok = "OK\n";
-            struct MHD_Response *r =
-                MHD_create_response_from_buffer(
-                    strlen(ok), (void *)ok,
-                    MHD_RESPMEM_PERSISTENT);
-            MHD_add_response_header(r,
-                "Connection", "keep-alive");
+            status = 500; msg = "Cannot publish chunk\n";
+        }
+
+        /* Drop the temp name in every case unless
+           renameat2 already moved it (after link()
+           the chunk is the second link) */
+        if (!moved)
+            unlink(sc->tmp);
+        sc->tmp[0] = '\0';
+
+        enum MHD_Result rv = MHD_NO;
+        struct MHD_Response *r =
+            MHD_create_response_from_buffer(
+                strlen(msg), (void *)msg,
+                MHD_RESPMEM_PERSISTENT);
+        if (r) {
+            if (status == 200)
+                MHD_add_response_header(r,
+                    "Connection", "keep-alive");
             rv = MHD_queue_response(
-                conn, 200, r);
+                conn, status, r);
             MHD_destroy_response(r);
         }
 
@@ -1083,14 +1358,14 @@ enum MHD_Result subserver_handler(
         char fid[128];
         uint32_t cidx = 0;
 
-        if (sscanf(url, "/retrieve/%64[^/]/%u", fid, &cidx) != 2 ||
-            validate_file_id(fid) != 0 ||
-            cidx > 999999) {
+        if (parse_chunk_url(url, "/retrieve/", fid,
+                            sizeof(fid), &cidx) != 0) {
 
             const char *e = "Bad URL\n";
             struct MHD_Response *r =
                 MHD_create_response_from_buffer(
                     strlen(e), (void *)e, MHD_RESPMEM_PERSISTENT);
+            if (!r) return MHD_NO;
             enum MHD_Result rv = MHD_queue_response(conn, 400, r);
             MHD_destroy_response(r);
             return rv;
@@ -1109,6 +1384,7 @@ enum MHD_Result subserver_handler(
                 MHD_create_response_from_buffer(
                     strlen(nf), (void *)nf,
                     MHD_RESPMEM_PERSISTENT);
+            if (!r) return MHD_NO;
             enum MHD_Result rv =
                 MHD_queue_response(
                     conn, 404, r);
@@ -1125,6 +1401,7 @@ enum MHD_Result subserver_handler(
                 MHD_create_response_from_buffer(
                     strlen(e), (void *)e,
                     MHD_RESPMEM_PERSISTENT);
+            if (!r) return MHD_NO;
             enum MHD_Result rv =
                 MHD_queue_response(
                     conn, 404, r);
@@ -1137,7 +1414,12 @@ enum MHD_Result subserver_handler(
         struct MHD_Response *r =
             MHD_create_response_from_fd(
                 (uint64_t)st.st_size, fd);
-        /* fd is closed by MHD after response */
+        /* fd is closed by MHD after response;
+           on failure it is still ours */
+        if (!r) {
+            close(fd);
+            return MHD_NO;
+        }
 
         MHD_add_response_header(r,
             "Content-Type",
@@ -1162,6 +1444,7 @@ enum MHD_Result subserver_handler(
         struct MHD_Response *r =
             MHD_create_response_from_buffer(
                 strlen(denied), (void *)denied, MHD_RESPMEM_PERSISTENT);
+        if (!r) return MHD_NO;
         enum MHD_Result rv = MHD_queue_response(conn, 403, r);
         MHD_destroy_response(r);
         return rv;
@@ -1176,7 +1459,11 @@ enum MHD_Result subserver_handler(
         MHD_create_response_from_buffer(
             strlen(nf), (void *)nf,
             MHD_RESPMEM_PERSISTENT);
-    return MHD_queue_response(conn, 404, r);
+    if (!r) return MHD_NO;
+    enum MHD_Result rv =
+        MHD_queue_response(conn, 404, r);
+    if (r) MHD_destroy_response(r);
+    return rv;
 }
 
 /* ──────────────────────────────────────────────────────────────
@@ -1253,16 +1540,23 @@ int storage_start_subserver(int index,
         (unsigned int)30,
         MHD_OPTION_SOCK_ADDR,
         (struct sockaddr *)&sub_bind,
+        MHD_OPTION_NOTIFY_COMPLETED,
+        &subserver_completed, NULL,
         MHD_OPTION_END);
 
+    /* Copy under the lock; ss is not used after
+       the unlock */
+    int port = ss->port;
+
     if (!ss->daemon) {
+        int err = errno;
         pthread_mutex_unlock(
             &app.subserver_mutex);
         gui_post_log(log_target,
             "Sub-server #%d failed on "
             "port %d: %s",
-            index, ss->port,
-            strerror(errno));
+            index, port,
+            strerror(err));
         return -1;
     }
 
@@ -1273,7 +1567,7 @@ int storage_start_subserver(int index,
         gui_post_log(log_target,
             "Sub-server #%d on port %d "
             "(multi-threaded)",
-            index, ss->port);
+            index, port);
 
     return 0;
 }

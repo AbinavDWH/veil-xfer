@@ -33,6 +33,12 @@ int protocol_build_upload(const char *filepath,
                           char *file_id_out,
                           int log_target);
 
+/* protocol_parse_upload / protocol_parse_upload_metadata return
+   0 on success (or identical re-registration), -1 on error, and
+   PROTO_ERR_CONFLICT (-2) when the file id (or its 16-char on-disk
+   prefix) is already registered by a different upload. */
+#define PROTO_ERR_CONFLICT   (-2)
+
 int protocol_parse_upload(const unsigned char *data,
                           size_t len,
                           char *file_id_out,

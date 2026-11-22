@@ -21,8 +21,10 @@
 
 #include "app.h"
 
-/* Start the main server (handles upload/download/info) */
-void server_start(int log_target);
+/* Start the main server (handles upload/download/info).
+   Returns 0 when the server is running afterwards (started now, or
+   already running), -1 when it could not be started (T-63). */
+int server_start(int log_target);
 
 /* Stop the main server */
 void server_stop(int log_target);

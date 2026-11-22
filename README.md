@@ -4,8 +4,23 @@
 
 Veil-Xfer is a privacy-focused file transfer application that enables anonymous, end-to-end encrypted file sharing through the Tor network. Built with a GTK3 graphical interface, it provides multiple transfer modes — server hosting, direct send, peer-to-peer — all routed through Tor onion services for maximum anonymity.
 
+> **Note**: This is **not** the official [Veil-Xfer](https://Veil-Xfer.org) project by Freedom of the Press Foundation. This is an independent, unaffiliated project that happens to share the same name.
 
 ---
+
+## Knowledge Graph
+
+This project has a graphify Obsidian vault for architecture reference:
+
+- **Vault:** `~/vaults/veil_xfer/`
+- **Graph:** `/home/abinav/Program/fileshare_v4/graphify-out/graph.json`
+- **Report:** `/home/abinav/Program/fileshare_v4/graphify-out/GRAPH_REPORT.md`
+- **Communities:** P2P Module, Main HTTP Server, Protocol Implementation, Storage Engine, Crypto Implementation, Client Operations, Parallel Chunk Transfer, Tor Instance Pool, Sub-Server Tor Management, Onion Service Lifecycle, GUI pages (Server/Share/Send/Recv/Vault/P2P/Advanced), Security Audit Report, Project Papers & Reports, Design Thinking docs, Java Conversion Plan, architecture/threat-model diagrams, report-generation scripts (134 communities, rebuilt 2026-11-22)
+
+To rebuild the vault after code changes:
+```bash
+graphify /home/abinav/Program/fileshare_v4 --obsidian --obsidian-dir ~/vaults/veil_xfer
+```
 
 ## Features
 
@@ -53,7 +68,7 @@ Veil-Xfer is a privacy-focused file transfer application that enables anonymous,
 ### Prerequisites
 
 - **OS**: Linux (Debian/Ubuntu, Fedora, Arch)
-- **Tor**: Must be installed and available in `$PATH`
+- **Tor**: Must be installed in one of `/usr/bin`, `/usr/sbin`, `/usr/local/bin` or `/snap/bin` (for security, `$PATH` is not searched)
 - **GCC**: C compiler with C11 support
 
 ### Install Dependencies
@@ -86,6 +101,25 @@ make run
 make release
 # Output: Veil-Xfer.bin (stripped, hardened)
 ```
+
+### Stop
+
+```bash
+# Close the GTK window or Ctrl+C in terminal
+pkill -f Veil-Xfer
+```
+
+Closing the window, Ctrl+C (SIGINT) and `pkill` (SIGTERM) all run a full shutdown. That stops the main server, the sub-servers, the P2P session and every Tor process the app started. Avoid `kill -9`: it skips cleanup and leaves child `tor` processes running. If that happens, find them with `pgrep -a tor` and stop them by PID.
+
+---
+
+## Quick Reference
+
+| Service | Port | Description |
+|---------|------|-------------|
+| Main Server | 8443 | HTTP server (libmicrohttpd) |
+| Sub-servers | 10000–10127 | Per-sub-server Tor hidden services |
+| P2P Default | 9900 | Peer-to-peer transfers |
 
 ---
 
@@ -149,17 +183,34 @@ The build system enables the following protections by default:
 
 - **Stack Protector** (`-fstack-protector-strong`)
 - **Position Independent Executable** (`-fPIE` / `-pie`)
-- **FORTIFY_SOURCE** level 2
+- **FORTIFY_SOURCE** level 3 (`-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3`)
 - **Full RELRO** (`-Wl,-z,relro,-z,now`)
 - **Non-executable stack** (`-Wl,-z,noexecstack`)
 - **Stack clash protection** (`-fstack-clash-protection`)
-- **Control flow protection** (`-fcf-protection`)
+- **Control flow protection / CET** (`-fcf-protection`)
+- **Zero-initialised automatic variables** (`-ftrivial-auto-var-init=zero`)
+- **Strict flexible arrays** (`-fstrict-flex-arrays=3`) and **no strict-overflow assumptions** (`-fno-strict-overflow`)
+- **Errors on** format-string misuse and implicit function declarations
+- `-Wl,--as-needed`
 
 Verify with:
 ```bash
 make release
 # Prints security check results
+# (known issue: its executable-stack line always prints OK; check with
+#  `readelf -lW Veil-Xfer.bin | grep GNU_STACK`, which should show RW, not RWE)
 ```
+
+### Runtime security defaults
+
+- **File permissions:** the process runs with `umask 077`. Every data directory is created or tightened to **0700**: `secure_vault/`, `chunk_store/`, `file_meta/`, `tor_data/`, `keys/` and `received_files/`. Files are created 0600. If other local users need to read received files, copy them out of `received_files/`.
+- **Tor only:** sub-server and P2P traffic is **fail-closed**. If no Tor SOCKS proxy is available, transfers are refused instead of going direct. `no_proxy`/`NO_PROXY` environment variables are ignored.
+- **Local Tor detection:** a local port such as 9050 or 9150 counts as Tor only if it completes a real SOCKS5 handshake.
+- **Chunk store:** `/store` is create-only. An existing chunk is never overwritten, and a repeat returns `409`.
+
+### Security audit
+
+A full security audit (2026-11) is in [`.audit/REPORT.md`](.audit/REPORT.md). It found 64 triaged issues, including 2 Critical and 9 High; all Critical and High issues are fixed and independently verified. The report also lists the open design items that need a decision (for example, the download password is still sent to the server).
 
 ---
 

@@ -44,6 +44,7 @@
 #define APP_NAME            "Veil-Xfer"
 #define APP_VERSION         "5.0.0"
 #define CHUNK_SIZE          (512 * 1024)
+#define MAX_CHUNK_BYTES     (4096 * 1024)
 #define AES_KEY_LEN         32
 #define AES_IV_LEN          12
 #define AES_TAG_LEN         16
@@ -327,6 +328,7 @@ typedef struct {
     /* Advanced page */
     GtkWidget     *adv_page;
     GtkWidget     *adv_chunks_per_sub_entry;
+    GtkWidget     *adv_chunk_size_entry;
     GtkWidget     *adv_retry_timeout_entry;
     GtkWidget     *adv_max_retries_entry;
     GtkWidget     *adv_thread_count_entry;

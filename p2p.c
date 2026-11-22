@@ -38,19 +38,49 @@
  * P2P STATE
  * ══════════════════════════════════════════════════════════════ */
 
-static P2PState p2p = {0};
+/* The two mutexes are initialised here once and are never
+   re-initialised, memset or destroyed (T-29A). */
+static P2PState p2p = {
+    .subs_mutex = PTHREAD_MUTEX_INITIALIZER,
+    .mutex      = PTHREAD_MUTEX_INITIALIZER,
+};
+
+/* ── Sender lifecycle (file-static, not in app.h) ──────────
+ * p2p_life serialises p2p_start_sender / p2p_stop_sender.
+ * The sender thread is joinable; Stop sets p2p_stop_req,
+ * joins it, and only then tears the share down, so nothing
+ * the thread still uses is freed under it and a tor it
+ * launches is always seen by the teardown. The thread never
+ * takes p2p_life. */
+static pthread_mutex_t p2p_life = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t       p2p_thr;
+static int             p2p_thr_live;   /* under p2p_life */
+static int             p2p_thr_done;   /* atomic */
+static int             p2p_stop_req;   /* atomic */
+
+static int p2p_stopping(void)
+{
+    return __atomic_load_n(&p2p_stop_req,
+                           __ATOMIC_ACQUIRE);
+}
 
 /* ── Forward declarations ──────────────────────────────────── */
 
 static int  p2p_find_tor(char *out, size_t sz);
 static void p2p_clean_datadir(const char *ddir);
 static void p2p_fix_permissions(const char *hsdir);
+static void p2p_teardown(int log_target);
 
 /* ══════════════════════════════════════════════════════════════
  * CURL HELPERS
  * ══════════════════════════════════════════════════════════════ */
 
-typedef struct { Buf *buf; } P2PCurlCtx;
+/* max = per-request response cap (0 = 512 MiB default) */
+typedef struct { Buf *buf; size_t max; } P2PCurlCtx;
+
+/* Receiver: at most this many local tor circuits, whatever
+   the peer lists (each one is a tor process). */
+#define P2P_RECV_MAX_POOL  16
 
 static size_t p2p_write_cb(void *data, size_t size,
                            size_t nmemb, void *userp)
@@ -59,9 +89,12 @@ static size_t p2p_write_cb(void *data, size_t size,
     if (size != 0 && nmemb > SIZE_MAX / size)
         return 0;
     size_t total = size * nmemb;
-    if (ctx->buf->len + total > (size_t)512 * 1024 * 1024)
+    size_t cap = ctx->max ? ctx->max
+                          : (size_t)512 * 1024 * 1024;
+    if (total > cap || ctx->buf->len > cap - total)
         return 0;
-    buf_add(ctx->buf, data, total);
+    if (buf_add(ctx->buf, data, total) != 0)
+        return 0;
     return total;
 }
 
@@ -86,14 +119,39 @@ static int p2p_find_tor(char *out, size_t sz)
     return -1;
 }
 
+/* Fork child, before exec: stdin from /dev/null,
+   stdout+stderr to logp, every other fd closed (also
+   >= 1024). Async-signal-safe calls only (T-51). */
+static void p2p_child_fds(const char *logp, int max_fd)
+{
+    int nfd = open("/dev/null", O_RDONLY);
+    if (nfd >= 0) {
+        dup2(nfd, STDIN_FILENO);
+        if (nfd > STDERR_FILENO) close(nfd);
+    }
+    int fd = open(logp,
+        O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > STDERR_FILENO) close(fd);
+    }
+    if (close_range(3, ~0U, 0) != 0) {
+        /* e.g. ENOSYS on old kernels */
+        for (int f = 3; f < max_fd; f++)
+            close(f);
+    }
+}
+
 static void p2p_clean_datadir(const char *ddir)
 {
+    /* Never remove tor's state file (persistent entry
+       guards) or its lock file (single-instance
+       protection): only logs and partial caches. */
     const char *stale[] = {
-        "lock", "tor.log", "stdout.log", "state",
-        "cached-certs", "cached-consensus",
-        "cached-descriptors", "cached-descriptors.new",
-        "cached-microdesc-consensus",
-        "cached-microdescs", "cached-microdescs.new",
+        "tor.log", "stdout.log",
+        "cached-descriptors.new",
+        "cached-microdescs.new",
         "unverified-consensus",
         "unverified-microdesc-consensus",
         NULL
@@ -209,6 +267,68 @@ static void p2p_chunk_path(char *buf, size_t sz,
              P2P_STORE_DIR, fid, idx);
 }
 
+/* ── Sub-server access gate ────────────────────────────────
+ * /store is accepted only while this sender distributes its
+ * own chunks over loopback (before any onion exists), and
+ * only for its file_id and chunk range. /retrieve serves only
+ * the file_id of the current share. File-static on purpose
+ * (not in app.h). p2p_gate_mutex is never held across I/O, so
+ * the handlers may take it while p2p_distribute_chunks holds
+ * p2p.mutex and waits on them. */
+static pthread_mutex_t p2p_gate_mutex =
+    PTHREAD_MUTEX_INITIALIZER;
+static int      p2p_store_open;
+static char     p2p_store_fid[FILE_ID_HEX_LEN + 1];
+static uint32_t p2p_store_max;
+static char     p2p_serve_fid[FILE_ID_HEX_LEN + 1];
+static unsigned p2p_tmp_seq;
+
+static void p2p_gate_store(int open_it, const char *fid,
+                           uint32_t max)
+{
+    pthread_mutex_lock(&p2p_gate_mutex);
+    if (open_it && fid) {
+        snprintf(p2p_store_fid,
+                 sizeof(p2p_store_fid), "%s", fid);
+        p2p_store_max = max;
+        p2p_store_open = 1;
+    } else {
+        p2p_store_open = 0;
+        p2p_store_max = 0;
+        p2p_store_fid[0] = '\0';
+    }
+    pthread_mutex_unlock(&p2p_gate_mutex);
+}
+
+static void p2p_gate_serve(const char *fid)
+{
+    pthread_mutex_lock(&p2p_gate_mutex);
+    snprintf(p2p_serve_fid, sizeof(p2p_serve_fid),
+             "%s", fid ? fid : "");
+    pthread_mutex_unlock(&p2p_gate_mutex);
+}
+
+static int p2p_store_allowed(const char *fid,
+                             uint32_t idx)
+{
+    pthread_mutex_lock(&p2p_gate_mutex);
+    int ok = p2p_store_open &&
+             p2p_store_fid[0] != '\0' &&
+             strcmp(fid, p2p_store_fid) == 0 &&
+             idx < p2p_store_max;
+    pthread_mutex_unlock(&p2p_gate_mutex);
+    return ok;
+}
+
+static int p2p_serve_allowed(const char *fid)
+{
+    pthread_mutex_lock(&p2p_gate_mutex);
+    int ok = p2p_serve_fid[0] != '\0' &&
+             strcmp(fid, p2p_serve_fid) == 0;
+    pthread_mutex_unlock(&p2p_gate_mutex);
+    return ok;
+}
+
 /* ══════════════════════════════════════════════════════════════
  * P2P SUB-SERVER HTTP HANDLER
  * ══════════════════════════════════════════════════════════════ */
@@ -217,6 +337,7 @@ typedef struct {
     FILE  *fp;
     size_t total;
     char   path[4096];
+    char   tmp[4160];     /* private temp file, see /store */
     int    error;
 } P2PSubConn;
 
@@ -291,6 +412,22 @@ static enum MHD_Result p2p_sub_handler(
                 return rv;
             }
 
+            /* Only this sender's own loopback
+               distribution may store, and only
+               its file_id and chunk range. */
+            if (!p2p_store_allowed(fid, cidx)) {
+                const char *e = "Forbidden\n";
+                struct MHD_Response *r =
+                    MHD_create_response_from_buffer(
+                        strlen(e), (void *)e,
+                        MHD_RESPMEM_PERSISTENT);
+                enum MHD_Result rv =
+                    MHD_queue_response(conn,
+                        403, r);
+                MHD_destroy_response(r);
+                return rv;
+            }
+
             char dir[4096];
             p2p_chunk_dir(dir,
                 sizeof(dir), fid);
@@ -298,10 +435,35 @@ static enum MHD_Result p2p_sub_handler(
 
             P2PSubConn *sc =
                 calloc(1, sizeof(*sc));
+            if (!sc) return MHD_NO;
             p2p_chunk_path(sc->path,
                 sizeof(sc->path),
                 fid, cidx);
-            sc->fp = fopen(sc->path, "wb");
+
+            /* Write to a private temp file and
+               publish it with link() at the end:
+               an existing chunk is never
+               truncated or replaced. */
+            unsigned seq;
+            pthread_mutex_lock(&p2p_gate_mutex);
+            seq = ++p2p_tmp_seq;
+            pthread_mutex_unlock(&p2p_gate_mutex);
+            int tl = snprintf(sc->tmp,
+                sizeof(sc->tmp), "%s.%d.%u.part",
+                sc->path, (int)getpid(), seq);
+            int tfd = -1;
+            if (tl > 0 &&
+                (size_t)tl < sizeof(sc->tmp))
+                tfd = open(sc->tmp,
+                    O_WRONLY | O_CREAT | O_EXCL |
+                    O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (tfd >= 0) {
+                sc->fp = fdopen(tfd, "wb");
+                if (!sc->fp) {
+                    close(tfd);
+                    unlink(sc->tmp);
+                }
+            }
 
             if (!sc->fp) {
                 free(sc);
@@ -327,7 +489,7 @@ static enum MHD_Result p2p_sub_handler(
             if (!sc->error && sc->fp) {
                 if (sc->total +
                     *upload_data_size >
-                    (size_t)(CHUNK_SIZE +
+                    (size_t)(MAX_CHUNK_BYTES +
                              4096)) {
                     sc->error = 1;
                 } else {
@@ -346,21 +508,39 @@ static enum MHD_Result p2p_sub_handler(
         }
 
         if (sc->fp) {
-            fflush(sc->fp);
-            fclose(sc->fp);
+            if (fflush(sc->fp) != 0)
+                sc->error = 1;
+            if (fclose(sc->fp) != 0)
+                sc->error = 1;
             sc->fp = NULL;
         }
 
-        enum MHD_Result rv;
+        /* Publish: first writer wins (file ids
+           are content hashes). */
+        int code = 200;
+        const char *msg = "OK\n";
         if (sc->error) {
-            unlink(sc->path);
-            const char *e = "Write error\n";
+            code = 500; msg = "Write error\n";
+        } else if (sc->total == 0) {
+            code = 400; msg = "Empty body\n";
+        } else if (link(sc->tmp, sc->path) != 0) {
+            if (errno == EEXIST) {
+                code = 409; msg = "Exists\n";
+            } else {
+                code = 500; msg = "Write error\n";
+            }
+        }
+        unlink(sc->tmp);
+        sc->tmp[0] = '\0';
+
+        enum MHD_Result rv;
+        if (code != 200) {
             struct MHD_Response *r =
                 MHD_create_response_from_buffer(
-                    strlen(e), (void *)e,
+                    strlen(msg), (void *)msg,
                     MHD_RESPMEM_PERSISTENT);
             rv = MHD_queue_response(conn,
-                500, r);
+                (unsigned int)code, r);
             MHD_destroy_response(r);
         } else {
             const char *ok = "OK\n";
@@ -408,7 +588,10 @@ static enum MHD_Result p2p_sub_handler(
         p2p_chunk_path(path, sizeof(path),
                        fid, cidx);
 
-        int fd = open(path, O_RDONLY);
+        /* Serve only the current share's chunks
+           (same answer as a missing chunk). */
+        int fd = p2p_serve_allowed(fid) ?
+            open(path, O_RDONLY) : -1;
         if (fd < 0) {
             const char *nf = "Not found\n";
             struct MHD_Response *r =
@@ -441,6 +624,10 @@ static enum MHD_Result p2p_sub_handler(
         struct MHD_Response *r =
             MHD_create_response_from_fd(
                 (uint64_t)st.st_size, fd);
+        if (!r) {
+            close(fd);
+            return MHD_NO;
+        }
         MHD_add_response_header(r,
             "Content-Type",
             "application/octet-stream");
@@ -458,7 +645,10 @@ static enum MHD_Result p2p_sub_handler(
         MHD_create_response_from_buffer(
             strlen(nf), (void *)nf,
             MHD_RESPMEM_PERSISTENT);
-    return MHD_queue_response(conn, 404, r);
+    enum MHD_Result rv =
+        MHD_queue_response(conn, 404, r);
+    MHD_destroy_response(r);
+    return rv;
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -497,8 +687,9 @@ static int p2p_build_download_payload(
 
     /* Copy entire payload */
     buf_reserve(download_out, upload_len);
-    buf_add(download_out,
-            upload_payload, upload_len);
+    if (buf_add(download_out,
+                upload_payload, upload_len) != 0)
+        return -1;
 
     /* Overwrite magic: SD4U → SD4D */
     memcpy(download_out->data,
@@ -519,6 +710,133 @@ static int p2p_build_download_payload(
 
 typedef struct { Buf buf; } P2PMainConn;
 
+/* ── Password check for /p2p-download[-full] ───────────────
+ * The 1M-iteration KDF runs OUTSIDE p2p.mutex (so ping,
+ * metadata and Stop are not blocked), one at a time, with a
+ * 1 s delay after a failure (<= ~1 guess/s globally). An
+ * empty password is rejected before the KDF.
+ * Returns 0 = ok (salt_out = salt it was checked against),
+ * -1 = wrong password, -2 = busy or Stop requested. */
+static pthread_mutex_t p2p_kdf_lock =
+    PTHREAD_MUTEX_INITIALIZER;
+
+static int p2p_check_password(const char *password,
+                              size_t pw_len,
+                              unsigned char *salt_out)
+{
+    if (pw_len == 0)
+        return -1;
+
+    unsigned char salt[SALT_LEN];
+    unsigned char verify[HASH_LEN];
+    unsigned char pwd_key[AES_KEY_LEN];
+
+    pthread_mutex_lock(&p2p.mutex);
+    int have = (p2p.payload != NULL);
+    memcpy(salt, p2p.pw_salt, SALT_LEN);
+    memcpy(verify, p2p.pw_verify, HASH_LEN);
+    pthread_mutex_unlock(&p2p.mutex);
+    if (!have)
+        return -1;
+
+    /* Queue for the KDF slot: bounded (30 s) wait in
+       100 ms steps; give up at once on Stop, since
+       Stop/exit wait for every in-flight request. */
+    struct timespec end, dl, nw;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += 30;
+    for (;;) {
+        if (p2p_stopping())
+            return -2;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_nsec += 100000000L;
+        if (dl.tv_nsec >= 1000000000L) {
+            dl.tv_sec++;
+            dl.tv_nsec -= 1000000000L;
+        }
+        int lr = pthread_mutex_timedlock(
+                     &p2p_kdf_lock, &dl);
+        if (lr == 0)
+            break;
+        if (lr != ETIMEDOUT)
+            return -2;
+        clock_gettime(CLOCK_MONOTONIC, &nw);
+        if (nw.tv_sec > end.tv_sec ||
+            (nw.tv_sec == end.tv_sec &&
+             nw.tv_nsec >= end.tv_nsec))
+            return -2;
+    }
+    if (p2p_stopping()) {
+        pthread_mutex_unlock(&p2p_kdf_lock);
+        return -2;
+    }
+
+    int bad = password_derive_key(password,
+                  salt, SALT_LEN,
+                  pwd_key, AES_KEY_LEN) != 0 ||
+              password_check_verifier(pwd_key,
+                  verify) != 0;
+    secure_wipe(pwd_key, sizeof(pwd_key));
+    /* 1 s failure delay, still holding the slot, in
+       100 ms steps that end early on Stop */
+    for (int i = 0; bad && i < 10 &&
+                    !p2p_stopping(); i++) {
+        struct timespec st = { 0, 100000000L };
+        while (nanosleep(&st, &st) != 0 &&
+               errno == EINTR)
+            ;
+    }
+    pthread_mutex_unlock(&p2p_kdf_lock);
+
+    if (bad)
+        return -1;
+    memcpy(salt_out, salt, SALT_LEN);
+    return 0;
+}
+
+/* Small JSON error reply (static body) */
+static enum MHD_Result p2p_reply_static(
+    struct MHD_Connection *conn,
+    unsigned int code, const char *body)
+{
+    struct MHD_Response *r =
+        MHD_create_response_from_buffer(
+            strlen(body), (void *)body,
+            MHD_RESPMEM_PERSISTENT);
+    enum MHD_Result rv =
+        MHD_queue_response(conn, code, r);
+    MHD_destroy_response(r);
+    return rv;
+}
+
+/* JSON string escape: '"', '\\' and control bytes; other
+   bytes (UTF-8) are copied. Never splits an escape; always
+   NUL-terminates (out_sz > 0). */
+static void p2p_json_escape(const char *in, char *out,
+                            size_t out_sz)
+{
+    size_t o = 0;
+    for (; *in; in++) {
+        unsigned char ch = (unsigned char)*in;
+        char esc[8];
+        size_t n;
+        if (ch == '"' || ch == '\\') {
+            esc[0] = '\\'; esc[1] = (char)ch; n = 2;
+        } else if (ch < 0x20 || ch == 0x7f) {
+            snprintf(esc, sizeof(esc),
+                     "\\u%04x", ch);
+            n = 6;
+        } else {
+            esc[0] = (char)ch; n = 1;
+        }
+        if (o + n >= out_sz)
+            break;
+        memcpy(out + o, esc, n);
+        o += n;
+    }
+    out[o] = '\0';
+}
+
 static enum MHD_Result p2p_main_handler(
     void *cls, struct MHD_Connection *conn,
     const char *url, const char *method,
@@ -533,8 +851,13 @@ static enum MHD_Result p2p_main_handler(
     if (strcmp(method, "GET") == 0 &&
         strcmp(url, "/p2p-ping") == 0) {
 
-        char resp[2048];
+        /* filename is JSON-escaped (up to 6x
+           its 511 bytes) */
+        char resp[4096];
+        char fname_esc[3200];
         pthread_mutex_lock(&p2p.mutex);
+        p2p_json_escape(p2p.filename,
+            fname_esc, sizeof(fname_esc));
         snprintf(resp, sizeof(resp),
             "{\"status\":\"ready\","
             "\"filename\":\"%s\","
@@ -543,7 +866,7 @@ static enum MHD_Result p2p_main_handler(
             "\"subs\":%d,"
             "\"file_id\":\"%s\","
             "\"version\":2}\n",
-            p2p.filename,
+            fname_esc,
             p2p.filesize,
             p2p.chunk_count,
             p2p.num_subs,
@@ -568,46 +891,31 @@ static enum MHD_Result p2p_main_handler(
     if (strcmp(method, "GET") == 0 &&
         strcmp(url, "/p2p-servers") == 0) {
 
-        const char *host =
-            MHD_lookup_connection_value(
-                conn, MHD_HEADER_KIND, "Host");
-        int remote =
-            (host && strstr(host, ".onion"));
-
+        /* Every daemon binds 127.0.0.1 and is published
+           only as an onion, and the Host header is
+           client-controlled: never list interface
+           addresses here (that deanonymises the host).
+           Only Tor-ready sub-server onions are listed. */
         Buf list;
         buf_init(&list);
         int listed = 0;
-
-        char lan_ip[256];
-        get_primary_ip(lan_ip, sizeof(lan_ip));
 
         pthread_mutex_lock(&p2p.subs_mutex);
         for (int i = 0; i < p2p.num_subs;
              i++) {
             P2PSubServer *ss = &p2p.subs[i];
-            if (!ss->active) continue;
+            if (!ss->active || !ss->tor_ready ||
+                !ss->onion_addr[0])
+                continue;
 
             char line[512];
-            if (remote) {
-                if (ss->tor_ready &&
-                    ss->onion_addr[0]) {
-                    snprintf(line,
-                        sizeof(line),
-                        "%s:80\n",
-                        ss->onion_addr);
-                    buf_add(&list, line,
-                            strlen(line));
-                    listed++;
-                }
-            } else {
-                snprintf(line,
-                    sizeof(line),
-                    "%s:%d\n",
-                    lan_ip, ss->port);
-                buf_add(&list, line,
-                        strlen(line));
+            snprintf(line,
+                sizeof(line),
+                "%s:80\n",
+                ss->onion_addr);
+            if (buf_add(&list, line,
+                        strlen(line)) == 0)
                 listed++;
-            }
         }
         pthread_mutex_unlock(&p2p.subs_mutex);
 
@@ -650,6 +958,7 @@ static enum MHD_Result p2p_main_handler(
         if (!*con_cls) {
             P2PMainConn *mc =
                 calloc(1, sizeof(*mc));
+            if (!mc) return MHD_NO;
             buf_init(&mc->buf);
             *con_cls = mc;
             return MHD_YES;
@@ -687,28 +996,35 @@ static enum MHD_Result p2p_main_handler(
         size_t pw_len = mc->buf.len;
         if (pw_len > sizeof(password) - 1)
             pw_len = sizeof(password) - 1;
-        memcpy(password, mc->buf.data, pw_len);
+        if (pw_len > 0)
+            memcpy(password, mc->buf.data, pw_len);
         password[pw_len] = '\0';
         buf_free(&mc->buf);
         free(mc);
         *con_cls = NULL;
 
-        unsigned char pwd_key[AES_KEY_LEN];
+        unsigned char salt[SALT_LEN];
+        int pv = p2p_check_password(password,
+                                    pw_len, salt);
+        secure_wipe(password, sizeof(password));
 
-        pthread_mutex_lock(&p2p.mutex);
+        if (pv == -2)
+            return p2p_reply_static(conn, 503,
+                "{\"error\":\"busy\"}\n");
 
-        if (password_derive_key(password,
-                p2p.pw_salt, SALT_LEN,
-                pwd_key, AES_KEY_LEN) != 0 ||
-            password_check_verifier(pwd_key,
-                p2p.pw_verify) != 0) {
+        /* Re-check under the lock that the share
+           is still the one the password was
+           verified against. */
+        if (pv == 0) {
+            pthread_mutex_lock(&p2p.mutex);
+            if (memcmp(salt, p2p.pw_salt,
+                       SALT_LEN) != 0) {
+                pthread_mutex_unlock(&p2p.mutex);
+                pv = -1;
+            }
+        }
 
-            pthread_mutex_unlock(&p2p.mutex);
-            secure_wipe(password,
-                sizeof(password));
-            secure_wipe(pwd_key,
-                sizeof(pwd_key));
-
+        if (pv != 0) {
             gui_post_log(LOG_P2P,
                 "P2P download denied: "
                 "wrong password");
@@ -727,11 +1043,7 @@ static enum MHD_Result p2p_main_handler(
             return rv;
         }
 
-        secure_wipe(password,
-            sizeof(password));
-        secure_wipe(pwd_key,
-            sizeof(pwd_key));
-
+        /* p2p.mutex is held from here */
         gui_post_log(LOG_P2P,
             "\xE2\x9C\x93 Password verified"
             " — sending metadata");
@@ -792,6 +1104,7 @@ static enum MHD_Result p2p_main_handler(
         if (!*con_cls) {
             P2PMainConn *mc =
                 calloc(1, sizeof(*mc));
+            if (!mc) return MHD_NO;
             buf_init(&mc->buf);
             *con_cls = mc;
             return MHD_YES;
@@ -829,28 +1142,32 @@ static enum MHD_Result p2p_main_handler(
         size_t pw_len = mc->buf.len;
         if (pw_len > sizeof(password) - 1)
             pw_len = sizeof(password) - 1;
-        memcpy(password, mc->buf.data, pw_len);
+        if (pw_len > 0)
+            memcpy(password, mc->buf.data, pw_len);
         password[pw_len] = '\0';
         buf_free(&mc->buf);
         free(mc);
         *con_cls = NULL;
 
-        unsigned char pwd_key[AES_KEY_LEN];
+        unsigned char salt[SALT_LEN];
+        int pv = p2p_check_password(password,
+                                    pw_len, salt);
+        secure_wipe(password, sizeof(password));
 
-        pthread_mutex_lock(&p2p.mutex);
+        if (pv == -2)
+            return p2p_reply_static(conn, 503,
+                "{\"error\":\"busy\"}\n");
 
-        if (password_derive_key(password,
-                p2p.pw_salt, SALT_LEN,
-                pwd_key, AES_KEY_LEN) != 0 ||
-            password_check_verifier(pwd_key,
-                p2p.pw_verify) != 0) {
+        if (pv == 0) {
+            pthread_mutex_lock(&p2p.mutex);
+            if (memcmp(salt, p2p.pw_salt,
+                       SALT_LEN) != 0) {
+                pthread_mutex_unlock(&p2p.mutex);
+                pv = -1;
+            }
+        }
 
-            pthread_mutex_unlock(&p2p.mutex);
-            secure_wipe(password,
-                sizeof(password));
-            secure_wipe(pwd_key,
-                sizeof(pwd_key));
-
+        if (pv != 0) {
             const char *e =
                 "{\"error\":"
                 "\"wrong_password\"}\n";
@@ -865,11 +1182,7 @@ static enum MHD_Result p2p_main_handler(
             return rv;
         }
 
-        secure_wipe(password,
-            sizeof(password));
-        secure_wipe(pwd_key,
-            sizeof(pwd_key));
-
+        /* p2p.mutex is held from here */
         gui_post_log(LOG_P2P,
             "\xE2\x9C\x93 Sending full "
             "payload (single-conn)");
@@ -904,11 +1217,19 @@ static enum MHD_Result p2p_main_handler(
 
         pthread_mutex_unlock(&p2p.mutex);
 
+        /* Hand the buffer to MHD (freed with the
+           response): no second full-size copy.
+           It is ciphertext, so skipping buf_free's
+           wipe is acceptable. */
         struct MHD_Response *r =
-            MHD_create_response_from_buffer(
+            MHD_create_response_from_buffer_with_free_callback(
                 dl_full.len,
                 dl_full.data,
-                MHD_RESPMEM_MUST_COPY);
+                &free);
+        if (!r) {
+            buf_free(&dl_full);
+            return MHD_NO;
+        }
         MHD_add_response_header(r,
             "Content-Type",
             "application/octet-stream");
@@ -916,7 +1237,6 @@ static enum MHD_Result p2p_main_handler(
             MHD_queue_response(conn,
                 200, r);
         MHD_destroy_response(r);
-        buf_free(&dl_full);
         return rv;
     }
 
@@ -931,6 +1251,39 @@ static enum MHD_Result p2p_main_handler(
         MHD_queue_response(conn, 404, r);
     MHD_destroy_response(r);
     return rv;
+}
+
+/* ── Request completion: free state of aborted requests ──── */
+
+static void p2p_sub_completed(void *cls,
+    struct MHD_Connection *c, void **con_cls,
+    enum MHD_RequestTerminationCode toe)
+{
+    (void)cls; (void)c; (void)toe;
+    P2PSubConn *sc = *con_cls;
+    if (!sc) return;
+    if (sc->fp) {
+        fclose(sc->fp);
+        sc->fp = NULL;
+    }
+    /* only the private temp file, never the
+       published chunk */
+    if (sc->tmp[0])
+        unlink(sc->tmp);
+    free(sc);
+    *con_cls = NULL;
+}
+
+static void p2p_main_completed(void *cls,
+    struct MHD_Connection *c, void **con_cls,
+    enum MHD_RequestTerminationCode toe)
+{
+    (void)cls; (void)c; (void)toe;
+    P2PMainConn *mc = *con_cls;
+    if (!mc) return;
+    buf_free(&mc->buf);
+    free(mc);
+    *con_cls = NULL;
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -967,6 +1320,8 @@ static int p2p_start_sub(int index,
         (unsigned int)32,
         MHD_OPTION_CONNECTION_TIMEOUT,
         (unsigned int)60,
+        MHD_OPTION_NOTIFY_COMPLETED,
+        &p2p_sub_completed, NULL,
         MHD_OPTION_SOCK_ADDR,
         (struct sockaddr *)&bind_addr,
         MHD_OPTION_END);
@@ -1047,26 +1402,20 @@ static int p2p_start_sub_tor(int index,
         ddir, hsdir, port, ddir);
     fclose(fp);
 
+    /* Everything the child needs is built before
+       fork(): the child only calls async-signal-safe
+       functions (T-51). */
+    char logp[300];
+    snprintf(logp, sizeof(logp),
+             "%s/stdout.log", ddir);
+    int max_fd = (int)sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0) max_fd = 4096;
+
     pid_t pid = fork();
     if (pid < 0) return -1;
 
     if (pid == 0) {
-        char logp[300];
-        snprintf(logp, sizeof(logp),
-                 "%s/stdout.log", ddir);
-        int fd = open(logp,
-            O_WRONLY | O_CREAT | O_TRUNC,
-            0600);
-        if (fd >= 0) {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-            close(fd);
-        }
-        int max_fd =
-            (int)sysconf(_SC_OPEN_MAX);
-        if (max_fd < 0) max_fd = 4096;
-        for (int f = 3; f < max_fd; f++)
-            close(f);
+        p2p_child_fds(logp, max_fd);
         execl(tor_bin, "tor",
               "-f", torrc, NULL);
         _exit(127);
@@ -1132,12 +1481,24 @@ static int p2p_wait_sub_tor(int index,
     char onion_buf[256] = {0};
 
     while (time(NULL) - start < timeout_sec) {
+        if (p2p_stopping())
+            return -1;
+
         /* Check process alive */
         if (pid > 0) {
             int status;
             pid_t r = waitpid(pid, &status,
                               WNOHANG);
             if (r > 0) {
+                /* reaped: never signal this
+                   PID again (T-33) */
+                pthread_mutex_lock(
+                    &p2p.subs_mutex);
+                if (p2p.subs[index].tor_pid
+                        == pid)
+                    p2p.subs[index].tor_pid = 0;
+                pthread_mutex_unlock(
+                    &p2p.subs_mutex);
                 gui_post_log(log_target,
                     "P2P sub[%d] Tor died",
                     index);
@@ -1294,26 +1655,20 @@ static int p2p_start_main_tor(int port,
         ddir, hsdir, port, ddir);
     fclose(fp);
 
+    /* Everything the child needs is built before
+       fork(): the child only calls async-signal-safe
+       functions (T-51). */
+    char logp[300];
+    snprintf(logp, sizeof(logp),
+             "%s/stdout.log", ddir);
+    int max_fd = (int)sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0) max_fd = 4096;
+
     pid_t pid = fork();
     if (pid < 0) return -1;
 
     if (pid == 0) {
-        char logp[300];
-        snprintf(logp, sizeof(logp),
-                 "%s/stdout.log", ddir);
-        int fd = open(logp,
-            O_WRONLY | O_CREAT | O_TRUNC,
-            0600);
-        if (fd >= 0) {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-            close(fd);
-        }
-        int max_fd =
-            (int)sysconf(_SC_OPEN_MAX);
-        if (max_fd < 0) max_fd = 4096;
-        for (int f = 3; f < max_fd; f++)
-            close(f);
+        p2p_child_fds(logp, max_fd);
         execl(tor_bin, "tor",
               "-f", torrc, NULL);
         _exit(127);
@@ -1346,12 +1701,17 @@ static int p2p_wait_main_tor(int timeout_sec,
     char onion_buf[256] = {0};
 
     while (time(NULL) - start < timeout_sec) {
+        if (p2p_stopping())
+            return -1;
+
         if (p2p.main_tor_pid > 0) {
             int status;
             pid_t r = waitpid(
                 p2p.main_tor_pid,
                 &status, WNOHANG);
             if (r > 0) {
+                /* reaped (T-33) */
+                p2p.main_tor_pid = 0;
                 gui_post_log(log_target,
                     "P2P main Tor exited");
                 return -1;
@@ -1476,7 +1836,7 @@ static int p2p_distribute_chunks(
 
     int cps = adv_config.chunks_per_sub;
     if (cps < 1) cps = 1;
-    if (cps > 8) cps = 8;
+    if (cps > 64) cps = 64;
 
     gui_post_log(log_target,
         "Distributing %u chunks across "
@@ -1541,6 +1901,10 @@ static int p2p_distribute_chunks(
 
         curl_easy_setopt(c,
             CURLOPT_URL, url);
+        /* loopback distribution: never through
+           an environment proxy (T-22) */
+        curl_easy_setopt(c,
+            CURLOPT_NOPROXY, "*");
         curl_easy_setopt(c,
             CURLOPT_POST, 1L);
         curl_easy_setopt(c,
@@ -1768,6 +2132,8 @@ static void *p2p_sender_thread(void *arg)
             "Encryption failed");
         goto fail;
     }
+    if (p2p_stopping())
+        goto stopped;
 
     /* Store in P2P state */
     pthread_mutex_lock(&p2p.mutex);
@@ -1806,6 +2172,8 @@ static void *p2p_sender_thread(void *arg)
 
     pthread_mutex_unlock(&p2p.mutex);
 
+    p2p_gate_serve(file_id);
+
     gui_post_log(lt, "File ID: %s", file_id);
     gui_post_progress(lt, 0.15);
 
@@ -1819,6 +2187,8 @@ static void *p2p_sender_thread(void *arg)
             "Failed to parse chunk map");
         goto fail;
     }
+    if (p2p_stopping())
+        goto stopped;
 
     gui_post_progress(lt, 0.2);
 
@@ -1847,6 +2217,8 @@ static void *p2p_sender_thread(void *arg)
 
     int started = 0;
     for (int i = 0; i < num_subs; i++) {
+        if (p2p_stopping())
+            goto stopped;
         if (p2p_start_sub(i, lt) == 0)
             started++;
     }
@@ -1865,13 +2237,22 @@ static void *p2p_sender_thread(void *arg)
 
     /* ── Step 4: Distribute ────────────────── */
 
+    if (p2p_stopping())
+        goto stopped;
+
     gui_post_log(lt,
         "Step 4: Distributing chunks...");
+    /* /store is open only for this window */
+    p2p_gate_store(1, file_id, p2p.chunk_count);
     p2p_distribute_chunks(lt);
+    p2p_gate_store(0, NULL, 0);
 
     gui_post_progress(lt, 0.6);
 
     /* ── Step 5: Main HTTP server ──────────── */
+
+    if (p2p_stopping())
+        goto stopped;
 
     gui_post_log(lt,
         "Step 5: Starting main server...");
@@ -1893,10 +2274,13 @@ static void *p2p_sender_thread(void *arg)
         &p2p_main_handler, NULL,
         MHD_OPTION_CONNECTION_LIMIT,
         (unsigned int)16,
+        /* idle timeout; MHD's default pool
+           (32 KiB) is enough: bodies are
+           buffered in P2PMainConn */
         MHD_OPTION_CONNECTION_TIMEOUT,
-        (unsigned int)300,
-        MHD_OPTION_CONNECTION_MEMORY_LIMIT,
-        (size_t)(512 * 1024 * 1024),
+        (unsigned int)60,
+        MHD_OPTION_NOTIFY_COMPLETED,
+        &p2p_main_completed, NULL,
         MHD_OPTION_SOCK_ADDR,
         (struct sockaddr *)&main_bind,
         MHD_OPTION_END);
@@ -1908,7 +2292,8 @@ static void *p2p_sender_thread(void *arg)
         goto fail;
     }
 
-    p2p.running = 1;
+    __atomic_store_n(&p2p.running, 1,
+                     __ATOMIC_RELEASE);
 
     char primary[256];
     get_primary_ip(primary,
@@ -1925,6 +2310,9 @@ static void *p2p_sender_thread(void *arg)
     gui_post_progress(lt, 0.65);
 
     /* ── Step 6: Tor hidden services ───────── */
+
+    if (p2p_stopping())
+        goto stopped;
 
     gui_post_log(lt,
         "Step 6: Starting Tor services...");
@@ -1957,6 +2345,9 @@ static void *p2p_sender_thread(void *arg)
 
     gui_post_progress(lt, 0.75);
 
+    if (p2p_stopping())
+        goto stopped;
+
     /* Sub-server onions */
     gui_post_log(lt,
         "Starting %d sub-server Tor "
@@ -1964,6 +2355,8 @@ static void *p2p_sender_thread(void *arg)
 
     int tor_launched = 0;
     for (int i = 0; i < num_subs; i++) {
+        if (p2p_stopping())
+            break;
         pthread_mutex_lock(
             &p2p.subs_mutex);
         int active = p2p.subs[i].active;
@@ -2001,23 +2394,36 @@ static void *p2p_sender_thread(void *arg)
                 &p2p.subs_mutex);
             if (!has_tor) continue;
 
-            P2PSubWaitArg *wa =
-                malloc(sizeof(*wa));
-            wa->idx = i;
-            wa->lt = lt;
-
-            pthread_create(&wt[i], NULL,
-                p2p_sub_wait_fn, wa);
-            wv[i] = 1;
+            /* No memory or no thread: wait for
+               this one inline instead (T-48) */
+            P2PSubWaitArg *wa = (wt && wv) ?
+                malloc(sizeof(*wa)) : NULL;
+            if (wa) {
+                wa->idx = i;
+                wa->lt = lt;
+                if (pthread_create(&wt[i], NULL,
+                        p2p_sub_wait_fn,
+                        wa) == 0) {
+                    wv[i] = 1;
+                    continue;
+                }
+                free(wa);
+            }
+            p2p_wait_sub_tor(i,
+                P2P_ONION_TIMEOUT, lt);
         }
 
-        for (int i = 0; i < num_subs; i++)
+        for (int i = 0; wv && i < num_subs;
+             i++)
             if (wv[i])
                 pthread_join(wt[i], NULL);
 
         free(wt);
         free(wv);
     }
+
+    if (p2p_stopping())
+        goto stopped;
 
     /* Count ready */
     int tor_ready = 0;
@@ -2065,6 +2471,11 @@ static void *p2p_sender_thread(void *arg)
     gui_post_log(lt,
         "Waiting for peer to connect...");
     gui_post_progress(lt, 1.0);
+    goto fail;
+
+stopped:
+    gui_post_log(lt,
+        "P2P setup cancelled by Stop");
 
 fail:
     buf_free(&payload);
@@ -2074,6 +2485,8 @@ fail:
         free(password);
     }
     free(filepath);
+    __atomic_store_n(&p2p_thr_done, 1,
+                     __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -2086,28 +2499,98 @@ void p2p_start_sender(const char *filepath,
                       int num_subs,
                       int log_target)
 {
-    if (p2p.running) {
+    pthread_mutex_lock(&p2p_life);
+
+    if (__atomic_load_n(&p2p.running,
+                        __ATOMIC_ACQUIRE) ||
+        (p2p_thr_live &&
+         !__atomic_load_n(&p2p_thr_done,
+                          __ATOMIC_ACQUIRE))) {
+        pthread_mutex_unlock(&p2p_life);
         gui_post_log(log_target,
             "P2P already running");
         return;
     }
 
-    memset(&p2p, 0, sizeof(p2p));
-    pthread_mutex_init(&p2p.mutex, NULL);
-    pthread_mutex_init(
-        &p2p.subs_mutex, NULL);
+    /* A previous setup that failed and was never
+       stopped: reap its thread and release what it
+       left (daemons, tors, chunks) first. */
+    if (p2p_thr_live) {
+        pthread_join(p2p_thr, NULL);
+        p2p_thr_live = 0;
+        /* Thread is joined: this only makes queued
+           password checks give up (R3-a). It is
+           cleared again below. */
+        __atomic_store_n(&p2p_stop_req, 1,
+                         __ATOMIC_RELEASE);
+        p2p_teardown(-1);
+    }
+
+    /* Reset the share state field by field: the
+       mutexes are never memset or re-initialised. */
+    pthread_mutex_lock(&p2p.mutex);
+    free(p2p.payload);
+    free(p2p.chunk_offsets);
+    free(p2p.chunk_sizes);
+    p2p.payload = NULL;
+    p2p.payload_len = 0;
+    memset(p2p.file_id, 0, sizeof(p2p.file_id));
+    p2p.chunk_count = 0;
+    p2p.chunk_offsets = NULL;
+    p2p.chunk_sizes = NULL;
+    p2p.header_len = 0;
+    memset(p2p.filename, 0, sizeof(p2p.filename));
+    p2p.filesize = 0;
+    memset(p2p.pw_salt, 0, sizeof(p2p.pw_salt));
+    memset(p2p.pw_verify, 0,
+           sizeof(p2p.pw_verify));
+    p2p.main_daemon = NULL;
+    p2p.running = 0;
+    p2p.main_tor_pid = 0;
+    memset(p2p.main_onion, 0,
+           sizeof(p2p.main_onion));
+    memset(p2p.main_tordata, 0,
+           sizeof(p2p.main_tordata));
+    p2p.main_tor_ready = 0;
+    pthread_mutex_unlock(&p2p.mutex);
+
+    pthread_mutex_lock(&p2p.subs_mutex);
+    memset(p2p.subs, 0, sizeof(p2p.subs));
+    p2p.num_subs = 0;
+    pthread_mutex_unlock(&p2p.subs_mutex);
+
+    __atomic_store_n(&p2p_stop_req, 0,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&p2p_thr_done, 0,
+                     __ATOMIC_RELEASE);
 
     P2PSendArgs *sa =
         malloc(sizeof(P2PSendArgs));
-    sa->filepath = strdup(filepath);
-    sa->password = strdup(password);
-    sa->num_subs = num_subs;
-    sa->log_target = log_target;
-
-    pthread_t t;
-    pthread_create(&t, NULL,
-        p2p_sender_thread, sa);
-    pthread_detach(t);
+    if (sa) {
+        sa->filepath = strdup(filepath);
+        sa->password = strdup(password);
+        sa->num_subs = num_subs;
+        sa->log_target = log_target;
+    }
+    if (!sa || !sa->filepath || !sa->password ||
+        pthread_create(&p2p_thr, NULL,
+            p2p_sender_thread, sa) != 0) {
+        if (sa) {
+            free(sa->filepath);
+            if (sa->password) {
+                secure_wipe(sa->password,
+                    strlen(sa->password));
+                free(sa->password);
+            }
+            free(sa);
+        }
+        pthread_mutex_unlock(&p2p_life);
+        gui_post_log(log_target,
+            "Cannot start P2P sender");
+        return;
+    }
+    p2p_thr_live = 1;
+    pthread_mutex_unlock(&p2p_life);
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -2119,25 +2602,51 @@ void p2p_stop_sender(int log_target)
     gui_post_log(log_target,
         "Stopping P2P sender...");
 
+    /* Idempotent. Ask a running setup thread to stop
+       and wait for it before tearing anything down. */
+    pthread_mutex_lock(&p2p_life);
+    __atomic_store_n(&p2p_stop_req, 1,
+                     __ATOMIC_RELEASE);
+    if (p2p_thr_live) {
+        pthread_join(p2p_thr, NULL);
+        p2p_thr_live = 0;
+    }
+    p2p_teardown(log_target);
+    pthread_mutex_unlock(&p2p_life);
+}
+
+/* Caller holds p2p_life and the sender thread is joined.
+   log_target < 0: no "stopped" log line. */
+static void p2p_teardown(int log_target)
+{
     if (p2p.main_daemon) {
         MHD_stop_daemon(p2p.main_daemon);
         p2p.main_daemon = NULL;
     }
 
     if (p2p.main_tor_pid > 0) {
+        /* SIGKILL only a child not yet reaped: a
+           reaped PID may belong to anyone (T-33) */
+        int reaped = 0;
         kill(p2p.main_tor_pid, SIGTERM);
         for (int i = 0; i < 10; i++) {
             int status;
-            if (waitpid(
+            pid_t r = waitpid(
                     p2p.main_tor_pid,
                     &status,
-                    WNOHANG) > 0)
+                    WNOHANG);
+            if (r > 0 ||
+                (r < 0 && errno == ECHILD)) {
+                reaped = 1;
                 break;
+            }
             usleep(500000);
         }
-        kill(p2p.main_tor_pid, SIGKILL);
-        waitpid(p2p.main_tor_pid,
-                NULL, 0);
+        if (!reaped) {
+            kill(p2p.main_tor_pid, SIGKILL);
+            waitpid(p2p.main_tor_pid,
+                    NULL, 0);
+        }
         p2p.main_tor_pid = 0;
     }
 
@@ -2156,10 +2665,15 @@ void p2p_stop_sender(int log_target)
     for (int i = 0; i < p2p.num_subs; i++) {
         if (p2p.subs[i].tor_pid > 0) {
             int status;
-            if (waitpid(
+            /* == 0: still running. -1/ECHILD
+               means already reaped: never
+               SIGKILL that PID (T-33). */
+            pid_t r = waitpid(
                     p2p.subs[i].tor_pid,
                     &status,
-                    WNOHANG) <= 0) {
+                    WNOHANG);
+            if (r == 0 ||
+                (r < 0 && errno == EINTR)) {
                 kill(p2p.subs[i].tor_pid,
                      SIGKILL);
                 waitpid(
@@ -2177,7 +2691,28 @@ void p2p_stop_sender(int log_target)
     }
     pthread_mutex_unlock(&p2p.subs_mutex);
 
+    p2p_gate_store(0, NULL, 0);
+    p2p_gate_serve(NULL);
+
     pthread_mutex_lock(&p2p.mutex);
+    /* Remove this share's chunk files (sub daemons
+       are stopped above). Plain, non-recursive:
+       only chunk_%06u.bin for i < chunk_count,
+       then the (now empty) directory. */
+    if (p2p_validate_fid(p2p.file_id) == 0 &&
+        p2p.chunk_count > 0) {
+        for (uint32_t i = 0;
+             i < p2p.chunk_count; i++) {
+            char cpath[4096];
+            p2p_chunk_path(cpath, sizeof(cpath),
+                           p2p.file_id, i);
+            unlink(cpath);
+        }
+        char cdir[4096];
+        p2p_chunk_dir(cdir, sizeof(cdir),
+                      p2p.file_id);
+        rmdir(cdir);
+    }
     if (p2p.payload) {
         free(p2p.payload);
         p2p.payload = NULL;
@@ -2195,10 +2730,8 @@ void p2p_stop_sender(int log_target)
     p2p.running = 0;
     pthread_mutex_unlock(&p2p.mutex);
 
-    pthread_mutex_destroy(&p2p.mutex);
-    pthread_mutex_destroy(
-        &p2p.subs_mutex);
-
+    if (log_target < 0)
+        return;
     gui_post_log(log_target,
         "P2P sender stopped");
     gui_post_progress(log_target, 0.0);
@@ -2244,9 +2777,28 @@ static int p2p_find_socks_port(
         struct timeval tv = {2, 0};
         setsockopt(s, SOL_SOCKET,
             SO_SNDTIMEO, &tv, sizeof(tv));
+        setsockopt(s, SOL_SOCKET,
+            SO_RCVTIMEO, &tv, sizeof(tv));
         int ok = (connect(s,
             (struct sockaddr *)&addr,
             sizeof(addr)) == 0);
+        /* Interim (T-32): require a SOCKS5
+           "no auth" answer, not just any TCP
+           listener. A local squatter that speaks
+           SOCKS5 still passes (Needs human). */
+        if (ok) {
+            const unsigned char greet[3] =
+                { 0x05, 0x01, 0x00 };
+            unsigned char resp[2] = { 0, 0 };
+            ok = send(s, greet, sizeof(greet),
+                      MSG_NOSIGNAL) ==
+                     (ssize_t)sizeof(greet) &&
+                 recv(s, resp, sizeof(resp),
+                      MSG_WAITALL) ==
+                     (ssize_t)sizeof(resp) &&
+                 resp[0] == 0x05 &&
+                 resp[1] == 0x00;
+        }
         close(s);
         if (ok) {
             snprintf(proxy_out, sz,
@@ -2389,14 +2941,20 @@ static void *p2p_recv_thread(void *arg)
             CURL *c = curl_easy_init();
             if (!c) continue;
 
-            if (mp)
+            if (mp) {
                 curl_easy_setopt(c,
                     CURLOPT_PROXY, mp);
+                /* never let no_proxy/NO_PROXY send
+                   this request direct (T-22) */
+                curl_easy_setopt(c,
+                    CURLOPT_NOPROXY, "");
+            }
 
             Buf resp;
             buf_init(&resp);
             P2PCurlCtx ctx = {
-                .buf = &resp
+                .buf = &resp,
+                .max = 8192     /* ping JSON */
             };
 
             curl_easy_setopt(c,
@@ -2428,23 +2986,27 @@ static void *p2p_recv_thread(void *arg)
                 /* Parse response */
                 char *json =
                     malloc(resp.len + 1);
-                memcpy(json, resp.data,
-                       resp.len);
-                json[resp.len] = '\0';
-                gui_post_log(lt,
-                    "\xE2\x9C\x93 Peer: %s",
-                    json);
-
-                /* Extract file_id */
-                if (extract_file_id_from_json(
-                        json, resp.len,
-                        file_id) == 0) {
+                if (json) {
+                    memcpy(json, resp.data,
+                           resp.len);
+                    json[resp.len] = '\0';
+                    /* The body is peer-controlled:
+                       never log it, only the
+                       extracted file_id below. */
                     gui_post_log(lt,
-                        "File ID: %.16s...",
-                        file_id);
-                }
+                        "\xE2\x9C\x93 Peer responded");
 
-                free(json);
+                    /* Extract file_id */
+                    if (extract_file_id_from_json(
+                            json, resp.len,
+                            file_id) == 0) {
+                        gui_post_log(lt,
+                            "File ID: %.16s...",
+                            file_id);
+                    }
+
+                    free(json);
+                }
                 buf_free(&resp);
                 ping_ok = 1;
                 break;
@@ -2511,14 +3073,20 @@ static void *p2p_recv_thread(void *arg)
             CURL *c = curl_easy_init();
             if (!c) continue;
 
-            if (mp)
+            if (mp) {
                 curl_easy_setopt(c,
                     CURLOPT_PROXY, mp);
+                /* never let no_proxy/NO_PROXY send
+                   this request direct (T-22) */
+                curl_easy_setopt(c,
+                    CURLOPT_NOPROXY, "");
+            }
 
             Buf resp;
             buf_init(&resp);
             P2PCurlCtx ctx = {
-                .buf = &resp
+                .buf = &resp,
+                .max = 64 * 1024 /* host:port list */
             };
 
             curl_easy_setopt(c,
@@ -2551,6 +3119,10 @@ static void *p2p_recv_thread(void *arg)
                    host:port\n */
                 char *copy =
                     malloc(resp.len + 1);
+                if (!copy) {
+                    buf_free(&resp);
+                    continue;
+                }
                 memcpy(copy, resp.data,
                        resp.len);
                 copy[resp.len] = '\0';
@@ -2643,6 +3215,8 @@ static void *p2p_recv_thread(void *arg)
             "proxy pool...");
 
         int pool_count = nsrv;
+        if (pool_count > P2P_RECV_MAX_POOL)
+            pool_count = P2P_RECV_MAX_POOL;
         if (pool_count > TOR_POOL_MAX)
             pool_count = TOR_POOL_MAX;
         if (pool_count < 4)
@@ -2666,6 +3240,15 @@ static void *p2p_recv_thread(void *arg)
                 num_pool_proxies = 1;
             }
         }
+    }
+
+    /* T-20: never let sub-server traffic go direct while
+       the main connection goes through Tor (also covers a
+       pool that started but lists no proxies) */
+    if (num_pool_proxies == 0 && mp) {
+        for (int k = 0; k < 4; k++)
+            pool_proxies[k] = mp;
+        num_pool_proxies = 4;
     }
 
     gui_post_progress(lt, 0.2);
@@ -2694,9 +3277,14 @@ static void *p2p_recv_thread(void *arg)
         CURL *c = curl_easy_init();
         if (!c) goto single_fallback;
 
-        if (mp)
+        if (mp) {
             curl_easy_setopt(c,
                 CURLOPT_PROXY, mp);
+            /* never let no_proxy/NO_PROXY send
+               this request direct (T-22) */
+            curl_easy_setopt(c,
+                CURLOPT_NOPROXY, "");
+        }
 
         P2PCurlCtx ctx = {
             .buf = &meta_resp
@@ -2818,15 +3406,22 @@ static void *p2p_recv_thread(void *arg)
             chunk_count,
             sizeof(uint32_t));
 
+        /* Reserve only what we hold; chunk_count
+           is peer-controlled (parallel.c sizes
+           the chunk part itself). */
         Buf assembled;
         buf_init(&assembled);
-        buf_reserve(&assembled,
-            meta_resp.len +
-            (size_t)chunk_count *
-                CHUNK_SIZE);
-        buf_add(&assembled,
-                meta_resp.data,
-                meta_resp.len);
+        if (!chunk_sizes ||
+            buf_add(&assembled,
+                    meta_resp.data,
+                    meta_resp.len) != 0) {
+            free(chunk_sizes);
+            buf_free(&assembled);
+            buf_free(&meta_resp);
+            gui_post_log(lt,
+                "Out of memory");
+            goto single_fallback;
+        }
 
         int prc =
             parallel_download_chunks(
@@ -2921,9 +3516,14 @@ single_fallback:
         CURL *c = curl_easy_init();
         if (!c) goto done;
 
-        if (mp)
+        if (mp) {
             curl_easy_setopt(c,
                 CURLOPT_PROXY, mp);
+            /* never let no_proxy/NO_PROXY send
+               this request direct (T-22) */
+            curl_easy_setopt(c,
+                CURLOPT_NOPROXY, "");
+        }
 
         Buf resp;
         buf_init(&resp);
@@ -3040,13 +3640,29 @@ void p2p_receive_file(const char *addr,
 {
     P2PRecvArgs *ra =
         malloc(sizeof(P2PRecvArgs));
-    ra->addr = strdup(addr);
-    ra->password = strdup(password);
-    ra->log_target = log_target;
+    if (ra) {
+        ra->addr = strdup(addr);
+        ra->password = strdup(password);
+        ra->log_target = log_target;
+    }
 
     pthread_t t;
-    pthread_create(&t, NULL,
-        p2p_recv_thread, ra);
+    if (!ra || !ra->addr || !ra->password ||
+        pthread_create(&t, NULL,
+            p2p_recv_thread, ra) != 0) {
+        if (ra) {
+            free(ra->addr);
+            if (ra->password) {
+                secure_wipe(ra->password,
+                    strlen(ra->password));
+                free(ra->password);
+            }
+            free(ra);
+        }
+        gui_post_log(log_target,
+            "Cannot start P2P receiver");
+        return;
+    }
     pthread_detach(t);
 }
 
@@ -3054,9 +3670,18 @@ void p2p_receive_file(const char *addr,
  * QUERY STATE
  * ══════════════════════════════════════════════════════════════ */
 
+/* 1 while a share is up OR its setup thread has not been
+   stopped/joined yet, so the exit paths (gui.c, main.c) also
+   stop a share that is still being set up (T-29A). */
 int p2p_is_running(void)
 {
-    return p2p.running;
+    if (__atomic_load_n(&p2p.running,
+                        __ATOMIC_ACQUIRE))
+        return 1;
+    pthread_mutex_lock(&p2p_life);
+    int live = p2p_thr_live;
+    pthread_mutex_unlock(&p2p_life);
+    return live;
 }
 
 const char *p2p_get_onion_address(void)

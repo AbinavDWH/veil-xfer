@@ -37,9 +37,6 @@ void sub_tor_stop_one(int sub_index, int log_target);
 /* Stop all */
 void sub_tor_stop_all(int log_target);
 
-/* Get .onion address for sub-server */
-const char *sub_tor_get_onion(int sub_index);
-
 int sub_tor_start_selected(int count, int log_target);
 
 #endif

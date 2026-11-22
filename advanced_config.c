@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <unistd.h>
 
@@ -32,6 +33,7 @@
  * ══════════════════════════════════════════════════════════════ */
 
 #define ADV_DEF_CHUNKS_PER_SUB    1
+#define ADV_DEF_CHUNK_SIZE_KB     512
 #define ADV_DEF_RETRY_TIMEOUT     60
 #define ADV_DEF_MAX_RETRIES       4
 #define ADV_DEF_DOWNLOAD_THREADS  0   /* 0 = auto */
@@ -39,6 +41,7 @@
 
 AdvancedConfig adv_config = {
     .chunks_per_sub    = ADV_DEF_CHUNKS_PER_SUB,
+    .chunk_size_kb     = ADV_DEF_CHUNK_SIZE_KB,
     .retry_timeout_sec = ADV_DEF_RETRY_TIMEOUT,
     .max_retries       = ADV_DEF_MAX_RETRIES,
     .download_threads  = ADV_DEF_DOWNLOAD_THREADS,
@@ -48,6 +51,7 @@ AdvancedConfig adv_config = {
 void adv_config_reset(void)
 {
     adv_config.chunks_per_sub    = ADV_DEF_CHUNKS_PER_SUB;
+    adv_config.chunk_size_kb     = ADV_DEF_CHUNK_SIZE_KB;
     adv_config.retry_timeout_sec = ADV_DEF_RETRY_TIMEOUT;
     adv_config.max_retries       = ADV_DEF_MAX_RETRIES;
     adv_config.download_threads  = ADV_DEF_DOWNLOAD_THREADS;
@@ -99,15 +103,20 @@ static int ensure_config_dir(void)
     if (!home || !home[0]) return -1;
 
     char dir[MAX_PATH_LEN];
+    int n;
 
     /* ~/.config */
-    snprintf(dir, sizeof(dir), "%s/.config", home);
-    mkdir(dir, 0755);
+    n = snprintf(dir, sizeof(dir), "%s/.config", home);
+    if (n < 0 || (size_t)n >= sizeof(dir)) return -1;
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+        return -1;
 
     /* ~/.config/Veil-Xfer */
-    snprintf(dir, sizeof(dir),
+    n = snprintf(dir, sizeof(dir),
         "%s/.config/%s", home, CONFIG_DIR_NAME);
-    mkdir(dir, 0700);
+    if (n < 0 || (size_t)n >= sizeof(dir)) return -1;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+        return -1;
 
     return 0;
 }
@@ -125,24 +134,44 @@ int adv_config_save(void)
     if (config_path(path, sizeof(path)) != 0)
         return -1;
 
-    FILE *f = fopen(path, "w");
-    if (!f) return -1;
+    /* Write a 0600 temp file (never through a symlink),
+       then rename() over the config: a full disk or a
+       crash can no longer leave a truncated file. */
+    char tmp[MAX_PATH_LEN];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
 
-    fprintf(f, "# Veil-Xfer Advanced Configuration\n");
-    fprintf(f, "# Auto-generated — edit with care\n\n");
-    fprintf(f, "chunks_per_sub=%d\n",
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC |
+                       O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    /* A stale .tmp left by a crash keeps its old mode */
+    if (fchmod(fd, 0600) != 0) { close(fd); unlink(tmp); return -1; }
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return -1; }
+
+    int werr = 0;   /* sign bit set if any fprintf failed */
+    werr |= fprintf(f, "# Veil-Xfer Advanced Configuration\n");
+    werr |= fprintf(f, "# Auto-generated — edit with care\n\n");
+    werr |= fprintf(f, "chunks_per_sub=%d\n",
         adv_config.chunks_per_sub);
-    fprintf(f, "retry_timeout_sec=%d\n",
+    werr |= fprintf(f, "chunk_size_kb=%d\n",
+        adv_config.chunk_size_kb);
+    werr |= fprintf(f, "retry_timeout_sec=%d\n",
         adv_config.retry_timeout_sec);
-    fprintf(f, "max_retries=%d\n",
+    werr |= fprintf(f, "max_retries=%d\n",
         adv_config.max_retries);
-    fprintf(f, "download_threads=%d\n",
+    werr |= fprintf(f, "download_threads=%d\n",
         adv_config.download_threads);
-    fprintf(f, "warmup_stagger_ms=%d\n",
+    werr |= fprintf(f, "warmup_stagger_ms=%d\n",
         adv_config.warmup_stagger_ms);
 
-    fclose(f);
-    chmod(path, 0600);
+    if (fflush(f) != 0) werr = -1;
+    if (fsync(fileno(f)) != 0 && errno != EINVAL) werr = -1;
+    if (fclose(f) != 0) werr = -1;
+    if (werr < 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
     return 0;
 }
 
@@ -178,9 +207,20 @@ int adv_config_load(void)
 
     char line[MAX_LINE_LEN];
     while (fgets(line, sizeof(line), f)) {
-        /* Strip newline */
         size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n')
+
+        /* Over-long line: discard it whole, so its tail
+           is not parsed as a separate key=value */
+        if (len > 0 && line[len - 1] != '\n' && !feof(f)) {
+            int c;
+            while ((c = fgetc(f)) != EOF && c != '\n')
+                ;
+            continue;
+        }
+
+        /* Strip newline (LF or CRLF) */
+        while (len > 0 && (line[len - 1] == '\n' ||
+                           line[len - 1] == '\r'))
             line[--len] = '\0';
 
         /* Skip comments and blank lines */
@@ -199,7 +239,10 @@ int adv_config_load(void)
 
         if (strcmp(key, "chunks_per_sub") == 0)
             adv_config.chunks_per_sub =
-                adv_config_clamp(v, 1, 8);
+                adv_config_clamp(v, 1, 64);
+        else if (strcmp(key, "chunk_size_kb") == 0)
+            adv_config.chunk_size_kb =
+                adv_config_clamp(v, 64, 4096);
         else if (strcmp(key, "retry_timeout_sec") == 0)
             adv_config.retry_timeout_sec =
                 adv_config_clamp(v, 15, 300);

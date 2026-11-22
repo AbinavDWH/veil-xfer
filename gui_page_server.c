@@ -24,6 +24,21 @@
 #include "onion.h"
 #include "sub_tor.h"
 
+#include <limits.h>
+
+/* strtol-based parse: the whole string must be a number in [lo, hi] */
+static int parse_int(const char *s, long lo, long hi, int *out)
+{
+    if (!s || !*s) return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < lo || v > hi)
+        return 0;
+    *out = (int)v;
+    return 1;
+}
+
 static void update_stats(void);
 static void refresh_stored_files(void);
 
@@ -75,12 +90,28 @@ static void refresh_sub_list(void)
     pthread_mutex_unlock(&app.subserver_mutex);
 }
 
+/* T-29B: 1 from on_start_tor_subs until tor_start_thread's completion
+   idle has run. GTK thread only. While set, Start-Tor, Add, Batch-add
+   and server Start stay insensitive (they would race the worker on
+   app.sub_servers / sub-server Tor); the Stop buttons stay usable. */
+static int tor_worker_busy;
+
+static void set_tor_busy(int busy)
+{
+    tor_worker_busy = busy;
+    gtk_widget_set_sensitive(app.server_tor_start_btn, !busy);
+    gtk_widget_set_sensitive(app.server_add_sub_btn, !busy);
+    gtk_widget_set_sensitive(app.server_batch_btn, !busy);
+    if (!app.server_running)
+        gtk_widget_set_sensitive(app.server_start_btn, !busy);
+}
+
 static gboolean refresh_sub_list_idle(gpointer data)
 {
     (void)data;
     refresh_sub_list();
     update_stats();
-    gtk_widget_set_sensitive(app.server_tor_start_btn, TRUE);
+    set_tor_busy(0);
     return G_SOURCE_REMOVE;
 }
 
@@ -101,8 +132,8 @@ static void on_start_tor_subs(GtkButton *b, gpointer u)
         GTK_ENTRY(app.server_tor_count_entry));
     int count = 0;
 
-    if (text && *text)
-        count = atoi(text);
+    if (!parse_int(text, 1, INT_MAX, &count))
+        count = 0;    /* empty/invalid: use the default below */
 
     if (count <= 0) {
         count = app.num_sub_servers;
@@ -125,12 +156,22 @@ static void on_start_tor_subs(GtkButton *b, gpointer u)
         "Starting %d independent Tor services (background)...",
         count);
 
-    gtk_widget_set_sensitive(app.server_tor_start_btn, FALSE);
+    set_tor_busy(1);
 
     int *cnt = malloc(sizeof(int));
+    if (!cnt) {
+        gui_post_log(LOG_SERVER, "Out of memory");
+        set_tor_busy(0);
+        return;
+    }
     *cnt = count;
     pthread_t t;
-    pthread_create(&t, NULL, tor_start_thread, cnt);
+    if (pthread_create(&t, NULL, tor_start_thread, cnt) != 0) {
+        free(cnt);
+        gui_post_log(LOG_SERVER, "Failed to start Tor worker thread");
+        set_tor_busy(0);
+        return;
+    }
     pthread_detach(t);
 }
 
@@ -140,7 +181,8 @@ static void on_stop_tor_subs(GtkButton *b, gpointer u)
     sub_tor_stop_all(LOG_SERVER);
     refresh_sub_list();
     update_stats();
-    gtk_widget_set_sensitive(app.server_tor_start_btn, TRUE);
+    /* T-29B: a running worker re-enables it from its completion idle */
+    gtk_widget_set_sensitive(app.server_tor_start_btn, !tor_worker_busy);
 }
 
 static void on_copy_onion(GtkButton *b, gpointer u)
@@ -203,17 +245,22 @@ static void refresh_stored_files(void)
         human_size(m->original_size, sz, sizeof(sz));
         snprintf(id_s, sizeof(id_s), "%.16s...", m->file_id);
         snprintf(ch, sizeof(ch), "%u chunks", m->chunk_count);
-        struct tm *tm = localtime(&m->upload_time);
-        if (tm) strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", tm);
+        struct tm tmv;
+        if (localtime_r(&m->upload_time, &tmv))
+            strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", &tmv);
         else strcpy(ts, "unknown");
+
+        /* original_name is uploader-controlled: GTK needs valid UTF-8 */
+        char *name_v = g_utf8_make_valid(m->original_name, -1);
 
         GtkTreeIter it;
         gtk_list_store_append(app.server_files_store, &it);
         gtk_list_store_set(app.server_files_store, &it,
             COL_ICON, "document-save-symbolic",
-            COL_NAME, m->original_name,
+            COL_NAME, name_v,
             COL_SIZE, sz, COL_PATH, ch,
             COL_STATUS, ts, COL_ID, id_s, -1);
+        g_free(name_v);
     }
     pthread_mutex_unlock(&app.stored_mutex);
 }
@@ -222,11 +269,19 @@ static void on_start(GtkButton *b, gpointer u)
 {
     (void)b; (void)u;
 
+    /* T-29B/R7-a: Start stays clickable while busy if the server was
+       started from the Share page; don't add sub-servers under the worker */
+    if (tor_worker_busy) {
+        gui_post_log(LOG_SERVER,
+            "Tor start in progress, try again when it finishes");
+        return;
+    }
+
     const char *text = gtk_entry_get_text(
         GTK_ENTRY(app.server_tor_count_entry));
     int count = 0;
-    if (text && *text)
-        count = atoi(text);
+    if (!parse_int(text, 1, INT_MAX, &count))
+        count = 0;    /* empty/invalid: use the default below */
 
     if (count <= 0) {
         count = app.num_sub_servers;
@@ -246,7 +301,12 @@ static void on_start(GtkButton *b, gpointer u)
         storage_add_subservers_batch(need, LOG_SERVER);
     }
 
-    server_start(LOG_SERVER);
+    if (server_start(LOG_SERVER) != 0) {
+        /* T-63: not running (bind failed): keep Start/Stop as they are */
+        refresh_sub_list();
+        update_stats();
+        return;
+    }
     gtk_widget_set_sensitive(app.server_start_btn, FALSE);
     gtk_widget_set_sensitive(app.server_stop_btn, TRUE);
 
@@ -267,7 +327,7 @@ static void on_stop(GtkButton *b, gpointer u)
 {
     (void)b; (void)u;
     server_stop(LOG_SERVER);
-    gtk_widget_set_sensitive(app.server_start_btn, TRUE);
+    gtk_widget_set_sensitive(app.server_start_btn, !tor_worker_busy);  /* T-29B */
     gtk_widget_set_sensitive(app.server_stop_btn, FALSE);
 
     if (app.server_onion_status)
@@ -305,10 +365,10 @@ static void on_add_sub(GtkButton *b, gpointer u)
         return;
     }
 
-    int port = atoi(text);
-    if (port < SUB_PORT_BASE || port > SUB_PORT_MAX) {
-        gui_post_log(LOG_SERVER, "Port %d out of range [%d\xe2\x80\x93%d]",
-            port, SUB_PORT_BASE, SUB_PORT_MAX);
+    int port = 0;
+    if (!parse_int(text, SUB_PORT_BASE, SUB_PORT_MAX, &port)) {
+        gui_post_log(LOG_SERVER, "Port %s out of range [%d\xe2\x80\x93%d]",
+            text, SUB_PORT_BASE, SUB_PORT_MAX);
         return;
     }
 
@@ -333,8 +393,8 @@ static void on_batch_add(GtkButton *b, gpointer u)
         return;
     }
 
-    int count = atoi(text);
-    if (count <= 0) {
+    int count = 0;
+    if (!parse_int(text, 1, INT_MAX, &count)) {
         gui_post_log(LOG_SERVER, "Enter a positive number");
         return;
     }
@@ -435,6 +495,7 @@ GtkWidget *gui_build_server_page(void)
     snprintf(ph, sizeof(ph), "%d\xe2\x80\x93%d", SUB_PORT_BASE, SUB_PORT_MAX);
     gtk_entry_set_placeholder_text(GTK_ENTRY(app.server_subserver_entry), ph);
     gtk_entry_set_width_chars(GTK_ENTRY(app.server_subserver_entry), 8);
+    gtk_entry_set_max_length(GTK_ENTRY(app.server_subserver_entry), 6);
     gtk_box_pack_start(GTK_BOX(single_row),
         app.server_subserver_entry, FALSE, FALSE, 0);
 
@@ -455,6 +516,7 @@ GtkWidget *gui_build_server_page(void)
     app.server_batch_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(app.server_batch_entry), "e.g., 10");
     gtk_entry_set_width_chars(GTK_ENTRY(app.server_batch_entry), 6);
+    gtk_entry_set_max_length(GTK_ENTRY(app.server_batch_entry), 6);
     gtk_box_pack_start(GTK_BOX(single_row),
         app.server_batch_entry, FALSE, FALSE, 0);
 
@@ -495,6 +557,8 @@ GtkWidget *gui_build_server_page(void)
     gtk_entry_set_placeholder_text(
         GTK_ENTRY(app.server_tor_count_entry), "e.g. 8");
     gtk_entry_set_width_chars(
+        GTK_ENTRY(app.server_tor_count_entry), 6);
+    gtk_entry_set_max_length(
         GTK_ENTRY(app.server_tor_count_entry), 6);
     gtk_box_pack_start(GTK_BOX(tor_row),
         app.server_tor_count_entry, FALSE, FALSE, 0);

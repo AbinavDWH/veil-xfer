@@ -22,18 +22,21 @@ CC       = gcc
 
 CFLAGS   = -Wall -Wextra -Wno-unused-parameter -O2 -g \
            $(shell pkg-config --cflags gtk+-3.0) \
-           -D_GNU_SOURCE \
            -fstack-protector-strong \
            -fPIE \
-           -D_FORTIFY_SOURCE=2 \
+           -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 \
            -Wformat \
            -Wformat-security \
            -Werror=format-security \
+           -Werror=implicit-function-declaration \
            -fstack-clash-protection \
            -fcf-protection \
-           -Wl,-z,noexecstack
+           -ftrivial-auto-var-init=zero \
+           -fno-strict-overflow \
+           -fstrict-flex-arrays=3
 
-LDFLAGS  = $(shell pkg-config --libs gtk+-3.0) \
+LDFLAGS  = -Wl,--as-needed \
+           $(shell pkg-config --libs gtk+-3.0) \
            -lmicrohttpd \
            -lcurl \
            -lssl \
@@ -107,7 +110,7 @@ dirs:
 	          $(META_DIR) $(TOR_DIR) $(KEY_DIR) 2>/dev/null || true
 	@chmod 700 $(VAULT_DIR) $(STORE_DIR) $(KEY_DIR) \
 	           $(META_DIR) $(TOR_DIR) 2>/dev/null || true
-	@chmod 755 $(OUTPUT_DIR) 2>/dev/null || true
+	@chmod 700 $(OUTPUT_DIR) 2>/dev/null || true
 
 # ── Link ───────────────────────────────────────────────────────
 $(TARGET): $(OBJS)
@@ -213,7 +216,7 @@ help:
 # Header dependencies
 # ══════════════════════════════════════════════════════════════
 
-main.o:            main.c app.h gui.h tor.h storage.h onion.h p2p.h advanced_config.h
+main.o:            main.c app.h gui.h tor.h storage.h onion.h tor_pool.h p2p.h advanced_config.h server.h sub_tor.h util.h
 
 util.o:            util.c util.h app.h
 
@@ -221,7 +224,7 @@ crypto.o:          crypto.c crypto.h util.h app.h
 
 network.o:         network.c network.h app.h
 
-tor.o:             tor.c tor.h app.h
+tor.o:             tor.c tor.h app.h gui_helpers.h
 
 filelist.o:        filelist.c filelist.h util.h app.h
 
@@ -237,10 +240,10 @@ gui_page_send.o:   gui_page_send.c gui_page_send.h gui_helpers.h client.h tor.h 
 
 gui_page_vault.o:  gui_page_vault.c gui_page_vault.h gui_helpers.h crypto.h util.h app.h
 
-gui_page_server.o: gui_page_server.c gui_page_server.h gui_helpers.h server.h storage.h onion.h util.h app.h
+gui_page_server.o: gui_page_server.c gui_page_server.h gui_helpers.h server.h storage.h onion.h util.h app.h sub_tor.h
 
 
-protocol.o:        protocol.c protocol.h storage.h crypto.h util.h gui_helpers.h app.h
+protocol.o:        protocol.c protocol.h storage.h crypto.h util.h gui_helpers.h app.h advanced_config.h
 
 storage.o:         storage.c storage.h crypto.h util.h gui_helpers.h app.h
 
@@ -250,13 +253,13 @@ onion.o:           onion.c onion.h gui_helpers.h util.h app.h
 
 tor_pool.o:        tor_pool.c tor_pool.h gui_helpers.h util.h app.h
 
-parallel.o:        parallel.c parallel.h gui_helpers.h util.h tor.h app.h
+parallel.o:        parallel.c parallel.h gui_helpers.h util.h tor.h app.h advanced_config.h
 
 client.o:          client.c client.h protocol.h crypto.h gui_helpers.h util.h tor.h parallel.h tor_pool.h app.h
 
-sub_tor.o:  sub_tor.c sub_tor.h gui_helpers.h util.h app.h
+sub_tor.o:  sub_tor.c sub_tor.h onion.h gui_helpers.h util.h app.h
 
-p2p.o:             p2p.c p2p.h crypto.h gui_helpers.h util.h network.h app.h
+p2p.o:             p2p.c p2p.h crypto.h gui_helpers.h util.h network.h app.h advanced_config.h parallel.h protocol.h tor_pool.h
 
 gui_page_p2p.o:    gui_page_p2p.c gui_page_p2p.h gui_helpers.h p2p.h util.h app.h
 

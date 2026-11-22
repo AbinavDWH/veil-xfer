@@ -1,0 +1,145 @@
+# ==============================================================================
+# Veil-Xfer - .gitignore
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Build Artifacts & Compiled Binaries
+# ------------------------------------------------------------------------------
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.a
+
+# Project Binaries (Makefile targets & legacy executables)
+/Veil-Xfer
+/Veil-Xfer.bin
+/veil
+/xfer
+/securedrop
+/securedrop.bin
+
+# Debugging & Core Dumps
+core
+core.*
+*.dSYM/
+*.gdb
+
+# ------------------------------------------------------------------------------
+# 2. Runtime Data, Storage & Sensitive Keys (Security Sensitive)
+# ------------------------------------------------------------------------------
+/secure_vault/
+/chunk_store/
+/file_meta/
+/tor_data/
+/received_files/
+/p2p_chunks/
+/data_for_reache_server/
+/keys/
+
+# Cryptographic Keys, Certificates & Secrets
+*.key
+*.pem
+*.crt
+*.priv
+*.secret
+*.cert
+*.der
+
+# ------------------------------------------------------------------------------
+# 3. Documents, Reports, LaTeX & Markdown Files
+# ------------------------------------------------------------------------------
+*.docx
+*.pdf
+*.md
+!README.md
+
+# LaTeX Build Intermediates
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.synctex.gz
+*.fdb_latexmk
+*.fls
+*.nav
+*.snm
+*.vrb
+*.dvi
+*.ps
+
+# ------------------------------------------------------------------------------
+# 4. Python Scripts, Bytecode & Virtual Environments
+# ------------------------------------------------------------------------------
+*.py
+__pycache__/
+*.py[cod]
+*$py.class
+*.pytest_cache/
+*.mypy_cache/
+*.ruff_cache/
+.venv/
+venv/
+env/
+ENV/
+
+# ------------------------------------------------------------------------------
+# 5. Images, Diagrams & Media
+# ------------------------------------------------------------------------------
+images/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.ico
+*.bmp
+*.tiff
+*.dot
+
+# ------------------------------------------------------------------------------
+# 6. Analysis, Audit & Tooling Output
+# ------------------------------------------------------------------------------
+.audit/
+graphify-out/
+.codex
+
+# ------------------------------------------------------------------------------
+# 7. Temporary, Backup & Office Lock Files
+# ------------------------------------------------------------------------------
+*.bak
+*.backup
+*~
+*.tmp
+*.temp
+*_backup.docx
+~$*.docx
+~$*.pptx
+~$*.xlsx
+
+# Archive files
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+*.7z
+
+# ------------------------------------------------------------------------------
+# 8. Editor, IDE & Operating System Files
+# ------------------------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.directory
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+*.tex
+*.cls

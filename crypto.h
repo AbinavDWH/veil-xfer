@@ -60,6 +60,7 @@ int decrypt_blob(const unsigned char *key,
 int gen_rsa_keys_to_pem(unsigned char *pub_pem, size_t *pub_len,
                         unsigned char *priv_pem, size_t *priv_len);
 int gen_rsa_keys_to_file(const char *pub_file, const char *priv_file);
+int rebuild_pub_from_priv(const char *pub_file, const char *priv_file);
 int rsa_encrypt_pem(const unsigned char *pub_pem, size_t pub_len,
                     const unsigned char *pt, size_t ptlen,
                     unsigned char *out, size_t *outlen);

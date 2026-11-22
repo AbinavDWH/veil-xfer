@@ -19,6 +19,8 @@
 #include "gui_helpers.h"
 #include "util.h"
 
+#define LOG_MAX_LINES 5000
+
 typedef struct {
     int     target;
     char   *log_msg;
@@ -80,6 +82,16 @@ static gboolean gui_idle(gpointer data)
         gtk_text_buffer_get_end_iter(buf, &end);
         gtk_text_buffer_insert(buf, &end, u->log_msg, -1);
 
+        /* Cap the log so remote-triggered lines cannot grow it forever */
+        int lines = gtk_text_buffer_get_line_count(buf);
+        if (lines > LOG_MAX_LINES) {
+            GtkTextIter s, e;
+            gtk_text_buffer_get_start_iter(buf, &s);
+            gtk_text_buffer_get_iter_at_line(buf, &e,
+                                             lines - LOG_MAX_LINES);
+            gtk_text_buffer_delete(buf, &s, &e);
+        }
+
         gtk_text_buffer_get_end_iter(buf, &end);
         GtkTextMark *mark =
             gtk_text_buffer_get_mark(buf, "scroll_end");
@@ -93,8 +105,6 @@ static gboolean gui_idle(gpointer data)
             gtk_text_view_scroll_to_mark(
                 GTK_TEXT_VIEW(log_view),
                 mark, 0.0, TRUE, 0.0, 1.0);
-
-        free(u->log_msg);
     }
 
     /* Update progress bar */
@@ -105,7 +115,6 @@ static gboolean gui_idle(gpointer data)
     /* Update address label */
     if (u->address && addr_lbl) {
         gtk_label_set_text(GTK_LABEL(addr_lbl), u->address);
-        free(u->address);
 
         /* Stop server animation — server is now active */
         if (u->target == LOG_SHARE && app.server_anim_timer) {
@@ -139,9 +148,12 @@ static gboolean gui_idle(gpointer data)
     if (u->file_id && app.send_fileid_label) {
         gtk_label_set_text(GTK_LABEL(app.send_fileid_label),
                            u->file_id);
-        free(u->file_id);
     }
 
+    /* Payloads are owned here whether or not a widget consumed them */
+    free(u->log_msg);
+    free(u->address);
+    free(u->file_id);
     free(u);
     return G_SOURCE_REMOVE;
 }
@@ -151,17 +163,38 @@ void gui_post_log(int target, const char *fmt, ...)
     va_list ap;
     char *msg = NULL;
     va_start(ap, fmt);
-    vasprintf(&msg, fmt, ap);
+    int n = vasprintf(&msg, fmt, ap);
     va_end(ap);
+    if (n < 0) return;    /* msg is undefined on failure */
+
+    /* Neutralise remote strings: invalid UTF-8 makes GTK drop the whole
+     * line, and control characters (newline, CR, ESC...) or the Unicode
+     * line/paragraph separators (GtkTextBuffer breaks lines on U+2029)
+     * forge lines. */
+    char *valid = g_utf8_make_valid(msg, -1);
+    free(msg);
+    GString *gs = g_string_sized_new(strlen(valid));
+    for (const char *p = valid; *p; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if ((c < 0x20 && c != '\t') || (c >= 0x7f && c <= 0x9f) ||
+            c == 0x2028 || c == 0x2029)
+            g_string_append_c(gs, ' ');
+        else
+            g_string_append_len(gs, p, g_utf8_next_char(p) - p);
+    }
+    g_free(valid);
+    char *clean = g_string_free(gs, FALSE);
 
     char ts[32];
     get_timestamp(ts, sizeof(ts));
 
     char *full = NULL;
-    asprintf(&full, "[%s] %s\n", ts, msg);
-    free(msg);
+    n = asprintf(&full, "[%s] %s\n", ts, clean);
+    g_free(clean);
+    if (n < 0) return;
 
     GuiUpdate *u = calloc(1, sizeof(GuiUpdate));
+    if (!u) { free(full); return; }
     u->target   = target;
     u->log_msg  = full;
     u->progress = -1.0;
@@ -171,6 +204,7 @@ void gui_post_log(int target, const char *fmt, ...)
 void gui_post_progress(int target, double f)
 {
     GuiUpdate *u = calloc(1, sizeof(GuiUpdate));
+    if (!u) return;
     u->target   = target;
     u->progress = f;
     g_idle_add(gui_idle, u);
@@ -179,8 +213,10 @@ void gui_post_progress(int target, double f)
 void gui_post_address(int target, const char *a)
 {
     GuiUpdate *u = calloc(1, sizeof(GuiUpdate));
+    if (!u) return;
     u->target   = target;
     u->address  = strdup(a);
+    if (!u->address) { free(u); return; }
     u->progress = -1.0;
     g_idle_add(gui_idle, u);
 }
@@ -188,6 +224,7 @@ void gui_post_address(int target, const char *a)
 void gui_post_downloads(int c)
 {
     GuiUpdate *u = calloc(1, sizeof(GuiUpdate));
+    if (!u) return;
     u->target    = LOG_SHARE;
     u->upd_dl    = 1;
     u->downloads = c;
@@ -206,8 +243,10 @@ void gui_post_uploads(int count)
 void gui_post_fileid(const char *file_id)
 {
     GuiUpdate *u = calloc(1, sizeof(GuiUpdate));
+    if (!u) return;
     u->target   = LOG_SEND;
     u->file_id  = strdup(file_id);
+    if (!u->file_id) { free(u); return; }
     u->progress = -1.0;
     g_idle_add(gui_idle, u);
 }

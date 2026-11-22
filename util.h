@@ -27,8 +27,8 @@ void     get_timestamp(char *buf, size_t bufsz);
 /* Dynamic buffer */
 void     buf_init(Buf *b);
 int      buf_add(Buf *b, const void *src, size_t n);
-void     buf_u32(Buf *b, uint32_t v);
-void     buf_u64(Buf *b, uint64_t v);
+int      buf_u32(Buf *b, uint32_t v);
+int      buf_u64(Buf *b, uint64_t v);
 void     buf_free(Buf *b);
 void     buf_reserve(Buf *b, size_t n);
 

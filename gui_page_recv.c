@@ -47,7 +47,9 @@ static void on_fetch(GtkButton *b, gpointer u)
         gui_post_log(LOG_RECV, "Enter server address");
         return;
     }
-    if (!file_id || strlen(file_id) < 16) {
+    /* Backend copies exactly FILE_ID_HEX_LEN bytes: require 64 hex chars */
+    if (!file_id || strlen(file_id) != FILE_ID_HEX_LEN ||
+        strspn(file_id, "0123456789abcdefABCDEF") != FILE_ID_HEX_LEN) {
         gui_post_log(LOG_RECV,
             "Enter valid file ID (64 hex characters)");
         return;
@@ -74,6 +76,8 @@ static void on_fetch(GtkButton *b, gpointer u)
     gui_post_progress(LOG_RECV, 0.0);
 
     client_download_file(server, file_id, password);
+    /* Backend has its own copy; don't keep the password in the widget */
+    gtk_entry_set_text(GTK_ENTRY(app.recv_password_entry), "");
 }
 
 static void on_scan_tor(GtkButton *b, gpointer u)
@@ -85,7 +89,7 @@ static void on_scan_tor(GtkButton *b, gpointer u)
 
     int n = tor_active_count();
     if (n == 0) {
-        gui_post_log(LOG_RECV, "");
+        gui_post_log(LOG_RECV, "%s", "");
         gui_post_log(LOG_RECV,
             "To use .onion addresses, install Tor:");
         gui_post_log(LOG_RECV,

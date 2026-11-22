@@ -43,4 +43,23 @@ const char *onion_get_hostname(void);
 /* Stop Tor process */
 void onion_stop(int log_target);
 
+/* 1 if s is exactly a v3 onion hostname: 56 base32
+   chars [a-z2-7] + ".onion" (62 chars), else 0.
+   Used to validate tor's hs/hostname before it is
+   published (e.g. in /servers). static inline so
+   that harnesses including one .c still link. */
+static inline int onion_is_valid_v3(const char *s)
+{
+    if (!s || strlen(s) != 62 ||
+        strcmp(s + 56, ".onion") != 0)
+        return 0;
+    for (int i = 0; i < 56; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') ||
+              (c >= '2' && c <= '7')))
+            return 0;
+    }
+    return 1;
+}
+
 #endif /* ONION_H */

@@ -29,6 +29,13 @@ void filelist_add(const char *path)
         return;
     }
 
+    /* A path that does not fit would be stored truncated (naming a
+     * different file) and would defeat the duplicate check: refuse it */
+    if (strlen(path) >= sizeof(app.files[0].path)) {
+        pthread_mutex_unlock(&app.file_mutex);
+        return;
+    }
+
     /* Duplicate check */
     for (int i = 0; i < app.file_count; i++) {
         if (strcmp(app.files[i].path, path) == 0) {

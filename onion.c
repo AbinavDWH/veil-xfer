@@ -48,21 +48,10 @@ static int find_tor_binary(char *out, size_t sz)
         }
     }
 
-    /* Try PATH */
-    FILE *fp = popen("which tor 2>/dev/null", "r");
-    if (fp) {
-        if (fgets(out, (int)sz, fp)) {
-            size_t len = strlen(out);
-            if (len > 0 && out[len - 1] == '\n')
-                out[len - 1] = '\0';
-            pclose(fp);
-            if (access(out, X_OK) == 0)
-                return 0;
-        } else {
-            pclose(fp);
-        }
-    }
-
+    /* No PATH-search fallback: the old one ran
+       "which tor" through a shell with the inherited
+       PATH and exec'd whatever it printed (T-34).
+       Same policy as sub_tor.c. */
     return -1;
 }
 
@@ -80,11 +69,25 @@ static int write_torrc(int main_port,
              "%s", TOR_DATA_DIR);
     mkdir_p(ON.data_dir, 0700);
     mkdir_p(TOR_HS_DIR, 0700);
+    /* mkdir_p leaves pre-existing dirs untouched:
+       tighten them (tor requires 0700 for the HS dir;
+       same as sub_tor.c does) */
+    chmod(ON.data_dir, 0700);
+    chmod(TOR_HS_DIR, 0700);
 
     snprintf(ON.torrc_path, sizeof(ON.torrc_path),
              "%s/torrc", ON.data_dir);
 
-    FILE *fp = fopen(ON.torrc_path, "w");
+    /* 0600, never through a symlink (T-35) */
+    FILE *fp = NULL;
+    int tfd = open(ON.torrc_path,
+                   O_WRONLY | O_CREAT | O_TRUNC |
+                   O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (tfd >= 0) {
+        if (fchmod(tfd, 0600) != 0 ||
+            !(fp = fdopen(tfd, "w")))
+            close(tfd);
+    }
     if (!fp) {
         gui_post_log(log_target,
             "Cannot create torrc: %s",
@@ -92,8 +95,10 @@ static int write_torrc(int main_port,
         return -1;
     }
 
+    int werr = 0;
+
     /* Basic config */
-    fprintf(fp,
+    werr |= fprintf(fp,
         "# Veil-Xfer auto-generated torrc\n"
         "SocksPort 0\n"
         "DataDirectory %s\n"
@@ -101,7 +106,7 @@ static int write_torrc(int main_port,
         ON.data_dir, TOR_HS_DIR);
 
     /* Main server port */
-    fprintf(fp,
+    werr |= fprintf(fp,
         "HiddenServicePort %d 127.0.0.1:%d\n",
         ONION_VIRTUAL_PORT, main_port);
 
@@ -112,7 +117,7 @@ static int write_torrc(int main_port,
     /* Sub-server ports — each gets its own
        HiddenServicePort line on the SAME .onion */
     for (int i = 0; i < num_sub_ports; i++) {
-        fprintf(fp,
+        werr |= fprintf(fp,
             "HiddenServicePort %d 127.0.0.1:%d\n",
             sub_ports[i], sub_ports[i]);
     }
@@ -127,16 +132,55 @@ static int write_torrc(int main_port,
     }
 
     /* Logging */
-    fprintf(fp,
+    werr |= fprintf(fp,
         "Log notice file %s/tor.log\n",
         ON.data_dir);
 
-    fclose(fp);
+    /* fprintf < 0 sets the sign bit in werr */
+    if (fclose(fp) != 0 || werr < 0) {
+        gui_post_log(log_target,
+            "Cannot write torrc: %s",
+            ON.torrc_path);
+        return -1;
+    }
 
     ON.virtual_port = ONION_VIRTUAL_PORT;
     ON.local_port   = main_port;
 
     return 0;
+}
+
+/* ────────────────────────────────────────────────────────────
+   CHILD FD HYGIENE (between fork and exec)
+
+   Only async-signal-safe calls: open/dup2/close/
+   close_range. stdin from /dev/null, stdout+stderr to
+   log_path (built by the parent), every other fd
+   closed, including fds >= 1024 (T-51).
+   ──────────────────────────────────────────────────────────── */
+
+static void onion_child_fds(const char *log_path)
+{
+    int nfd = open("/dev/null", O_RDONLY);
+    if (nfd >= 0) {
+        dup2(nfd, STDIN_FILENO);
+        if (nfd > STDERR_FILENO) close(nfd);
+    }
+
+    int fd = open(log_path,
+                  O_WRONLY | O_CREAT | O_TRUNC |
+                  O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > STDERR_FILENO) close(fd);
+    }
+
+    if (close_range(3, ~0U, 0) != 0) {
+        /* e.g. ENOSYS on old kernels */
+        for (int i = 3; i < 1024; i++)
+            close(i);
+    }
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -159,6 +203,13 @@ static int start_tor_process(int log_target)
     gui_post_log(log_target,
         "Torrc: %s", ON.torrc_path);
 
+    /* argv and log path built before fork(): the
+       child only makes async-signal-safe calls */
+    char *tor_argv[] = { "tor", "-f", ON.torrc_path, NULL };
+    char log_path[512];
+    snprintf(log_path, sizeof(log_path),
+             "%s/tor_stdout.log", ON.data_dir);
+
     pid_t pid = fork();
     if (pid < 0) {
         gui_post_log(log_target, "Fork failed");
@@ -166,29 +217,12 @@ static int start_tor_process(int log_target)
     }
 
     if (pid == 0) {
-        /* Child — exec tor */
+        /* Child — stdin /dev/null, stdout/stderr to
+           log, close every other fd, exec tor */
+        onion_child_fds(log_path);
 
-        /* Redirect stdout/stderr to log */
-        char log_path[512];
-        snprintf(log_path, sizeof(log_path),
-                 "%s/tor_stdout.log", ON.data_dir);
-
-        int fd = open(log_path,
-                      O_WRONLY | O_CREAT | O_TRUNC,
-                      0600);
-        if (fd >= 0) {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-            close(fd);
-        }
-
-        /* Close all other FDs */
-        for (int i = 3; i < 1024; i++)
-            close(i);
-
-        execlp(tor_bin, "tor",
-               "-f", ON.torrc_path,
-               NULL);
+        /* Absolute path, no PATH search */
+        execv(tor_bin, tor_argv);
 
         _exit(127);
     }
@@ -274,11 +308,16 @@ int onion_wait_for_address(int timeout_sec,
 
     while (time(NULL) - start < timeout_sec) {
         /* Check if tor process died */
-        if (ON.tor_pid > 0) {
+        pid_t tpid = ON.tor_pid;
+        if (tpid > 0) {
             int status;
-            pid_t r = waitpid(ON.tor_pid, &status,
+            pid_t r = waitpid(tpid, &status,
                               WNOHANG);
             if (r > 0) {
+                /* Reaped here: clear the PID so
+                   onion_stop never signals a
+                   recycled PID. */
+                ON.tor_pid = 0;
                 gui_post_log(log_target,
                     "Tor process exited "
                     "(status %d)", status);
@@ -334,11 +373,11 @@ int onion_wait_for_address(int timeout_sec,
                         addr[len-1] == ' '))
                     addr[--len] = '\0';
 
-                if (len > 6 &&
-                    strstr(addr, ".onion")) {
+                if (onion_is_valid_v3(addr)) {
 
-                    strncpy(ON.onion_address, addr,
-                            sizeof(ON.onion_address) - 1);
+                    snprintf(ON.onion_address,
+                             sizeof(ON.onion_address),
+                             "%s", addr);
 
                     snprintf(ON.full_address,
                              sizeof(ON.full_address),
@@ -403,25 +442,33 @@ const char *onion_get_hostname(void)
 
 void onion_stop(int log_target)
 {
-    if (!ON.running || ON.tor_pid <= 0) {
+    /* Local copy: onion_wait_for_address (another
+       thread) may reap the child and zero ON.tor_pid
+       meanwhile; waitpid(0)/kill(0) would hit the
+       whole process group. */
+    pid_t pid = ON.tor_pid;
+
+    if (!ON.running || pid <= 0) {
         ON.running = 0;
         return;
     }
 
     gui_post_log(log_target,
-        "Stopping Tor (PID %d)...", ON.tor_pid);
+        "Stopping Tor (PID %d)...", pid);
 
     /* Send SIGTERM first */
-    kill(ON.tor_pid, SIGTERM);
+    kill(pid, SIGTERM);
 
     /* Wait up to 10 seconds */
     for (int i = 0; i < 20; i++) {
         int status;
-        pid_t r = waitpid(ON.tor_pid, &status,
+        pid_t r = waitpid(pid, &status,
                           WNOHANG);
-        if (r > 0) {
+        if (r > 0 || (r < 0 && errno == ECHILD)) {
+            /* exited, or already reaped by the
+               wait thread: never SIGKILL it */
             gui_post_log(log_target,
-                "Tor stopped (PID %d)", ON.tor_pid);
+                "Tor stopped (PID %d)", pid);
             goto cleanup;
         }
         usleep(500000);
@@ -429,9 +476,9 @@ void onion_stop(int log_target)
 
     /* Force kill */
     gui_post_log(log_target,
-        "Force-killing Tor (PID %d)", ON.tor_pid);
-    kill(ON.tor_pid, SIGKILL);
-    waitpid(ON.tor_pid, NULL, 0);
+        "Force-killing Tor (PID %d)", pid);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
 
 cleanup:
     ON.tor_pid = 0;

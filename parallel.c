@@ -62,8 +62,23 @@
 /* Speed tracking window */
 #define SPEED_WINDOW_SEC       5
 
+/* T-10: limits for server-supplied chunk bodies.
+   A chunk blob is [idx 4][ctlen 4][IV][TAG][ct], with
+   ct <= MAX_CHUNK_BYTES (the sender's chunk size is
+   configurable up to 4096 KB, so CHUNK_SIZE is not a
+   safe bound).  The total over all chunks of one
+   download is capped like the single-connection path
+   (client.c write_callback, 512 MiB). */
+#define PARALLEL_MAX_CHUNK_BODY \
+    ((size_t)MAX_CHUNK_BYTES + 4096)
+#define PARALLEL_MAX_TOTAL \
+    ((size_t)512 * 1024 * 1024)
+
 typedef struct {
-    Buf *buf;
+    Buf    *buf;
+    size_t  max;        /* 0 = 64 MiB default        */
+    size_t *agg;        /* optional shared byte count */
+    size_t  agg_max;
 } PCurlCtx;
 
 static size_t p_write_cb(void *data, size_t size,
@@ -73,15 +88,58 @@ static size_t p_write_cb(void *data, size_t size,
     if (size != 0 && nmemb > SIZE_MAX / size)
         return 0;
     size_t total = size * nmemb;
-    if (ctx->buf->len + total > (size_t)64 * 1024 * 1024)
+    size_t max = ctx->max ? ctx->max
+                          : (size_t)64 * 1024 * 1024;
+    if (total > max || ctx->buf->len > max - total)
         return 0;
-    buf_add(ctx->buf, data, total);
+    if (ctx->agg) {
+        size_t now = __atomic_add_fetch(ctx->agg, total,
+                                        __ATOMIC_RELAXED);
+        if (now > ctx->agg_max) {
+            __atomic_sub_fetch(ctx->agg, total,
+                               __ATOMIC_RELAXED);
+            return 0;
+        }
+    }
+    if (buf_add(ctx->buf, data, total) != 0) {
+        if (ctx->agg)
+            __atomic_sub_fetch(ctx->agg, total,
+                               __ATOMIC_RELAXED);
+        return 0;
+    }
     return total;
 }
 
 static int addr_is_onion(const char *host)
 {
     return (host && strstr(host, ".onion"));
+}
+
+/* T-20: fail closed.  A NULL or empty proxy string makes
+   curl connect directly, so a proxy list that contains one
+   (or an .onion transfer with no proxies at all) is refused
+   instead of silently bypassing Tor. */
+static int proxies_unsafe(const char **proxies,
+                          int num_proxies,
+                          int is_onion,
+                          int log_target)
+{
+    if (num_proxies > 0) {
+        if (!proxies)
+            goto bad;
+        for (int i = 0; i < num_proxies; i++)
+            if (!proxies[i] || !proxies[i][0])
+                goto bad;
+        return 0;
+    }
+    if (is_onion)
+        goto bad;
+    return 0;
+bad:
+    gui_post_log(log_target,
+        "Refusing parallel transfer: no usable "
+        "Tor proxy (would connect directly)");
+    return 1;
 }
 
 /* ──────────────────────────────────────────────────────────────
@@ -187,6 +245,16 @@ static void speed_destroy(SpeedTracker *st)
  * connection are near-instant to start.
  * ────────────────────────────────────────────────────────────── */
 
+/* T-22: libcurl otherwise applies the environment's
+   no_proxy/NO_PROXY even when CURLOPT_PROXY is set, so a
+   server-chosen host matching it would bypass Tor.  Only
+   plain HTTP is ever used. */
+static void curl_harden(CURL *c)
+{
+    curl_easy_setopt(c, CURLOPT_NOPROXY, "");
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http");
+}
+
 typedef struct {
     CURL       *handle;
     const char *proxy;       /* assigned proxy   */
@@ -212,6 +280,8 @@ static CurlSlot *curl_slot_create(
     slot->reuse_count = 0;
 
     CURL *c = slot->handle;
+
+    curl_harden(c);
 
     /* Proxy */
     if (proxy && proxy[0])
@@ -267,9 +337,10 @@ static CurlSlot *curl_slot_create(
     curl_easy_setopt(c,
         CURLOPT_TCP_NODELAY, 1L);
 
-    /* Enable compression if server supports */
-    curl_easy_setopt(c,
-        CURLOPT_ACCEPT_ENCODING, "");
+    /* T-10: no CURLOPT_ACCEPT_ENCODING.  Chunks are
+       AES-GCM ciphertext (incompressible), and
+       decoding would let a small compressed body
+       expand to the full per-chunk limit. */
 
     return slot;
 }
@@ -320,6 +391,7 @@ int parallel_get_server_list(
     CURL *c = curl_easy_init();
     if (!c) return 0;
 
+    curl_harden(c);
     if (proxy && proxy[0])
         curl_easy_setopt(c, CURLOPT_PROXY,
                          proxy);
@@ -348,8 +420,15 @@ int parallel_get_server_list(
         return 0;
     }
 
+    /* T-49/T-48: check malloc; an empty 200 body
+       has resp.data == NULL (memcpy(NULL,0) is UB) */
     char *copy = malloc(resp.len + 1);
-    memcpy(copy, resp.data, resp.len);
+    if (!copy) {
+        buf_free(&resp);
+        return 0;
+    }
+    if (resp.len)
+        memcpy(copy, resp.data, resp.len);
     copy[resp.len] = '\0';
     buf_free(&resp);
 
@@ -377,7 +456,13 @@ int parallel_get_server_list(
                 hlen = sizeof(e->host) - 1;
             memcpy(e->host, line, hlen);
             e->host[hlen] = '\0';
-            e->port = atoi(colon + 1);
+            /* T-48: atoi overflow is UB and
+               accepted ports > 65535 */
+            char *pend;
+            long pv = strtol(colon + 1, &pend, 10);
+            e->port = (pend != colon + 1 &&
+                       pv >= 1 && pv <= 65535)
+                      ? (int)pv : 0;
             e->active = 1;
 
             if (e->port > 0)
@@ -409,6 +494,7 @@ static int warmup_circuit(const char *proxy,
     CURL *c = curl_easy_init();
     if (!c) return -1;
 
+    curl_harden(c);
     if (proxy && proxy[0])
         curl_easy_setopt(c, CURLOPT_PROXY,
                          proxy);
@@ -495,7 +581,13 @@ int parallel_warmup_circuits(
                              sizeof(WarmupArg));
     pthread_t *threads = malloc(
         (size_t)n * sizeof(pthread_t));
+    if (!args || !threads) {        /* T-48 */
+        free(args);
+        free(threads);
+        return 0;
+    }
 
+    int started = 0;                /* T-48 */
     for (int i = 0; i < n; i++) {
         int si = i % servers->count;
         args[i].proxy      = proxies[i];
@@ -507,19 +599,23 @@ int parallel_warmup_circuits(
         args[i].idx        = i;
         args[i].result     = -1;
 
-        pthread_create(&threads[i], NULL,
-                       warmup_thread, &args[i]);
+        /* T-48: join only threads that started */
+        if (pthread_create(&threads[i], NULL,
+                           warmup_thread,
+                           &args[i]) != 0)
+            break;
+        started++;
 
         /* Reduced stagger: 500ms */
         if (i < n - 1)
             usleep(500000);
     }
 
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < started; i++)
         pthread_join(threads[i], NULL);
 
     int warm = 0;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < started; i++) {
         if (args[i].result == 0)
             warm++;
     }
@@ -575,8 +671,19 @@ static void *upload_worker(void *arg)
         my_proxy = ctx->proxies[my_id % ctx->num_proxies];
     }
 
-    slot = curl_slot_create(my_proxy, ctx->is_onion);
-    if (!slot) return NULL;
+    /* T-20: never fall back to a direct
+       connection when proxies are in use */
+    if (ctx->num_proxies > 0 &&
+        (!my_proxy || !my_proxy[0]))
+        slot = NULL;
+    else
+        slot = curl_slot_create(my_proxy, ctx->is_onion);
+    if (!slot) {
+        pthread_mutex_lock(&ctx->mutex);
+        ctx->failed = 1;
+        pthread_mutex_unlock(&ctx->mutex);
+        return NULL;
+    }
 
     for (;;) {
         pthread_mutex_lock(&ctx->mutex);
@@ -670,8 +777,12 @@ static void *upload_worker(void *arg)
             curl_slist_free_all(hdr);
             buf_free(&discard);
 
+            /* T-06 follow-up (F2): since storage.c
+               is first-writer-wins, /store answers
+               409 when the chunk is already stored
+               (e.g. a retry after a lost 200) */
             if (res == CURLE_OK &&
-                code == 200) {
+                (code == 200 || code == 409)) {
                 success = 1;
                 break;
             }
@@ -753,6 +864,10 @@ int parallel_upload_chunks(
 {
     int is_onion = addr_is_onion(server_addr);
 
+    if (proxies_unsafe(proxies, num_proxies,
+                       is_onion, log_target))
+        return -1;
+
     if (is_onion && proxies &&
         num_proxies > 0) {
         int warm = parallel_warmup_circuits(
@@ -808,14 +923,23 @@ int parallel_upload_chunks(
         THREAD_STAGGER_ONION_US :
         THREAD_STAGGER_LAN_US;
 
-    for (int i = 0; i < nthreads; i++) {
-        pthread_create(&threads[i], NULL,
-                       upload_worker, &ctx);
+    /* T-48: check malloc/pthread_create and join
+       only the threads that started.  Workers
+       share one queue, so fewer threads still
+       finish the job; none at all is a failure. */
+    int started = 0;
+    for (int i = 0; threads && i < nthreads; i++) {
+        if (pthread_create(&threads[i], NULL,
+                           upload_worker, &ctx) != 0)
+            break;
+        started++;
         if (i < nthreads - 1)
             usleep(stagger);
     }
+    if (started == 0)
+        ctx.failed = 1;
 
-    for (int i = 0; i < nthreads; i++)
+    for (int i = 0; i < started; i++)
         pthread_join(threads[i], NULL);
 
     free(threads);
@@ -864,6 +988,9 @@ typedef struct {
     int                  thread_id_counter;
 
     SpeedTracker        *speed;
+
+    size_t               agg_bytes;  /* T-10: bytes held
+                                        in chunk_bufs */
 } ParallelDlCtx;
 
 static void *download_worker(void *arg)
@@ -883,8 +1010,22 @@ static void *download_worker(void *arg)
         my_proxy = ctx->proxies[my_id % ctx->num_proxies];
     }
 
-    slot = curl_slot_create(my_proxy, ctx->is_onion);
-    if (!slot) return NULL;
+    /* T-20: never fall back to a direct
+       connection when proxies are in use.
+       A worker that cannot start marks the
+       whole transfer failed (M3-09) instead of
+       letting it "succeed" with empty chunks. */
+    if (ctx->num_proxies > 0 &&
+        (!my_proxy || !my_proxy[0]))
+        slot = NULL;
+    else
+        slot = curl_slot_create(my_proxy, ctx->is_onion);
+    if (!slot) {
+        pthread_mutex_lock(&ctx->mutex);
+        ctx->failed = 1;
+        pthread_mutex_unlock(&ctx->mutex);
+        return NULL;
+    }
 
     int consecutive_ok = 0;
 
@@ -974,10 +1115,18 @@ static void *download_worker(void *arg)
             }
 
             /* Reset buffer for retry */
+            __atomic_sub_fetch(&ctx->agg_bytes,
+                               chunk->len,
+                               __ATOMIC_RELAXED);
             buf_free(chunk);
             buf_init(chunk);
 
-            PCurlCtx cctx = { .buf = chunk };
+            PCurlCtx cctx = {
+                .buf     = chunk,
+                .max     = PARALLEL_MAX_CHUNK_BODY,
+                .agg     = &ctx->agg_bytes,
+                .agg_max = PARALLEL_MAX_TOTAL,
+            };
 
             curl_easy_setopt(slot->handle,
                 CURLOPT_URL, url);
@@ -997,9 +1146,30 @@ static void *download_worker(void *arg)
                 CURLINFO_RESPONSE_CODE,
                 &code);
 
+            /* T-07 (M3-10): the body must be chunk
+               ci's blob [idx][ctlen][IV][TAG][ct]
+               with a self-consistent length;
+               otherwise retry (maybe another
+               sub-server) instead of accepting it */
+            int hdr_ok =
+                chunk->len >= 8 + AES_IV_LEN +
+                              AES_TAG_LEN &&
+                rd32(chunk->data) == (uint32_t)ci &&
+                (size_t)rd32(chunk->data + 4) ==
+                    chunk->len - (8 + AES_IV_LEN +
+                                  AES_TAG_LEN);
+
+            if (res == CURLE_OK && code == 200 &&
+                chunk->len > 0 && !hdr_ok)
+                gui_post_log(ctx->log_target,
+                    "↓ Chunk %d: malformed chunk "
+                    "from %s:%d (%zu bytes)",
+                    ci, srv->host, srv->port,
+                    chunk->len);
+
             if (res == CURLE_OK &&
                 code == 200 &&
-                chunk->len > 0) {
+                chunk->len > 0 && hdr_ok) {
 
                 success = 1;
                 consecutive_ok++;
@@ -1117,6 +1287,10 @@ int parallel_download_chunks(
     int log_target)
 {
     int is_onion = addr_is_onion(server_addr);
+
+    if (proxies_unsafe(proxies, num_proxies,
+                       is_onion, log_target))
+        return -1;
 
     /* ── Warm up circuits ──────────────────── */
 
@@ -1240,17 +1414,25 @@ int parallel_download_chunks(
     struct timeval dl_start;
     gettimeofday(&dl_start, NULL);
 
-    for (int i = 0; i < nthreads; i++) {
-        pthread_create(&threads[i], NULL,
-                       download_worker, &ctx);
+    /* T-48: check malloc/pthread_create; join
+       only the threads that started */
+    int started = 0;
+    for (int i = 0; threads && i < nthreads; i++) {
+        if (pthread_create(&threads[i], NULL,
+                           download_worker,
+                           &ctx) != 0)
+            break;
+        started++;
 
         if (i < nthreads - 1)
             usleep(stagger);
     }
+    if (started == 0)
+        ctx.failed = 1;
 
     /* ── Wait for all threads ──────────────── */
 
-    for (int i = 0; i < nthreads; i++)
+    for (int i = 0; i < started; i++)
         pthread_join(threads[i], NULL);
 
     free(threads);
@@ -1294,13 +1476,25 @@ int parallel_download_chunks(
     /* Reserve space in one shot */
     buf_reserve(assembled, total_size);
 
+    /* T-48: a failed buf_add would silently
+       truncate the assembled data */
+    int asm_fail = 0;
     for (int i = 0; i < chunk_count; i++) {
-        buf_add(assembled,
-                chunk_bufs[i].data,
-                chunk_bufs[i].len);
+        if (!asm_fail &&
+            buf_add(assembled,
+                    chunk_bufs[i].data,
+                    chunk_bufs[i].len) != 0)
+            asm_fail = 1;
         buf_free(&chunk_bufs[i]);
     }
     free(chunk_bufs);
+
+    if (asm_fail) {
+        speed_destroy(&speed);
+        gui_post_log(log_target,
+            "Assembly failed: out of memory");
+        return -1;
+    }
 
     /* ── Report ────────────────────────────── */
 
@@ -1360,6 +1554,10 @@ int parallel_download_chunks_streaming(
 {
     int is_onion = addr_is_onion(server_addr);
 
+    if (proxies_unsafe(proxies, num_proxies,
+                       is_onion, log_target))
+        return -1;
+
     if (is_onion && proxies &&
         num_proxies > 0) {
         parallel_warmup_circuits(
@@ -1415,14 +1613,22 @@ int parallel_download_chunks_streaming(
         THREAD_STAGGER_ONION_US :
         THREAD_STAGGER_LAN_US;
 
-    for (int i = 0; i < nthreads; i++) {
-        pthread_create(&threads[i], NULL,
-                       download_worker, &ctx);
+    /* T-48: check malloc/pthread_create; join
+       only the threads that started */
+    int started = 0;
+    for (int i = 0; threads && i < nthreads; i++) {
+        if (pthread_create(&threads[i], NULL,
+                           download_worker,
+                           &ctx) != 0)
+            break;
+        started++;
         if (i < nthreads - 1)
             usleep(stagger);
     }
+    if (started == 0)
+        ctx.failed = 1;
 
-    for (int i = 0; i < nthreads; i++)
+    for (int i = 0; i < started; i++)
         pthread_join(threads[i], NULL);
 
     free(threads);

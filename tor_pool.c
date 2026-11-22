@@ -25,6 +25,43 @@
 
 static TorPool pool = {0};
 
+/* T-21: serialises the whole pool lifecycle (start, stop, readers).
+   pool.mutex only ever guarded pool.next.  Lock order: pool_life_mu
+   before pool.mutex.  Nothing called with it held calls back into
+   tor_pool (gui_post_log only queues an idle callback). */
+static pthread_mutex_t pool_life_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Set by tor_pool_stop so that a bootstrap in progress (which holds
+   pool_life_mu for up to TOR_POOL_TIMEOUT) gives up quickly. */
+static int pool_abort = 0;
+
+/* T-21: proxy URLs handed out to callers.  They live here, not in
+   pool.entries[], and are never cleared, so a later pool restart
+   (memset) cannot turn a pointer a running transfer still holds into
+   an empty string, which would mean a direct connection. */
+static char stable_proxy[TOR_POOL_MAX][40];
+static pthread_once_t stable_once = PTHREAD_ONCE_INIT;
+
+static void stable_proxy_init(void)
+{
+    for (int i = 0; i < TOR_POOL_MAX; i++)
+        snprintf(stable_proxy[i], sizeof(stable_proxy[i]),
+                 "socks5h://127.0.0.1:%d",
+                 TOR_POOL_BASE_PORT + i);
+}
+
+static const char *stable_proxy_for(int port)
+{
+    if (port < TOR_POOL_BASE_PORT ||
+        port >= TOR_POOL_BASE_PORT + TOR_POOL_MAX)
+        return NULL;
+    pthread_once(&stable_once, stable_proxy_init);
+    return stable_proxy[port - TOR_POOL_BASE_PORT];
+}
+
+static int  tor_pool_ready_count_locked(void);
+static void tor_pool_stop_locked(int log_target);
+
 /* ────────────────────────────────────────────────────────────
    FIND TOR BINARY
    ──────────────────────────────────────────────────────────── */
@@ -47,20 +84,9 @@ static int find_tor_bin(char *out, size_t sz)
         }
     }
 
-    FILE *fp = popen("which tor 2>/dev/null", "r");
-    if (fp) {
-        if (fgets(out, (int)sz, fp)) {
-            size_t len = strlen(out);
-            if (len > 0 && out[len - 1] == '\n')
-                out[len - 1] = '\0';
-            pclose(fp);
-            if (access(out, X_OK) == 0)
-                return 0;
-        } else {
-            pclose(fp);
-        }
-    }
-
+    /* T-34: no PATH-dependent popen("which tor")
+       fallback; only the fixed absolute paths above
+       (as sub_tor.c already does). */
     return -1;
 }
 
@@ -128,8 +154,11 @@ static int verify_socks5_port(int port)
     ssize_t n = recv(s, response, 2, 0);
     close(s);
 
-    /* Valid SOCKS5 response: version=5, method */
-    return (n == 2 && response[0] == 0x05);
+    /* Valid SOCKS5 response: version=5 and the
+       "no auth" method we offered (T-32: 0xFF =
+       "no acceptable method" is not usable) */
+    return (n == 2 && response[0] == 0x05 &&
+            response[1] == 0x00);
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -138,11 +167,11 @@ static int verify_socks5_port(int port)
    Each on its own port with own DataDirectory.
    ──────────────────────────────────────────────────────────── */
 
-int tor_pool_start(int count, int log_target)
+static int tor_pool_start_locked(int count, int log_target)
 {
     /* Already running? Return existing count */
     if (pool.initialized && pool.count > 0) {
-        int ready = tor_pool_ready_count();
+        int ready = tor_pool_ready_count_locked();
         if (ready > 0) {
             gui_post_log(log_target,
                 "Tor pool already running: "
@@ -166,6 +195,11 @@ int tor_pool_start(int count, int log_target)
         return 0;
     }
 
+    /* T-21: never discard live children: reap/kill whatever a
+       previous (e.g. timed-out, 0-ready) pool still owns. */
+    if (pool.initialized || pool.count > 0)
+        tor_pool_stop_locked(log_target);
+
     memset(&pool, 0, sizeof(pool));
     pthread_mutex_init(&pool.mutex, NULL);
 
@@ -184,31 +218,22 @@ int tor_pool_start(int count, int log_target)
     int launched = 0;
 
     for (int i = 0; i < count; i++) {
+        if (pool.count >= TOR_POOL_MAX)
+            break;
         int sport = TOR_POOL_BASE_PORT + i;
         TorPoolEntry *e = &pool.entries[pool.count];
 
-        /* Check if port already in use
-           (leftover from previous run) */
+        /* Check if port already in use.
+           T-32 (interim): never adopt a listener
+           we did not start (pid <= 0).  Any local
+           user can bind 9060+ and speak SOCKS5;
+           adopting it would hand them the onion
+           address, file id and password. */
         if (port_open(sport)) {
-            if (verify_socks5_port(sport)) {
-                gui_post_log(log_target,
-                    "  Pool[%d] port %d already "
-                    "active (reusing)",
-                    i, sport);
-
-                e->pid = 0;  /* not our process */
-                e->socks_port = sport;
-                snprintf(e->proxy, sizeof(e->proxy),
-                    "socks5h://127.0.0.1:%d", sport);
-                e->ready = 1;
-                pool.count++;
-                launched++;
-                continue;
-            }
-            /* Port open but not SOCKS5 — skip */
             gui_post_log(log_target,
-                "  Pool[%d] port %d in use "
-                "(not SOCKS5), skipping", i, sport);
+                "  Pool[%d] port %d in use by "
+                "another process, skipping",
+                i, sport);
             continue;
         }
 
@@ -242,6 +267,16 @@ int tor_pool_start(int count, int log_target)
 
         fclose(fp);
 
+        /* T-51: everything the child needs is built
+           before fork(): only async-signal-safe calls
+           run in the child of this threaded process */
+        char logpath[600];
+        snprintf(logpath, sizeof(logpath),
+                 "%s/stdout.log", ddir);
+        char *const targv[] = {
+            "tor", "-f", torrc_path, NULL
+        };
+
         /* Fork and exec Tor */
         pid_t pid = fork();
 
@@ -254,25 +289,34 @@ int tor_pool_start(int count, int log_target)
         if (pid == 0) {
             /* Child process */
 
+            /* stdin from /dev/null */
+            int nfd = open("/dev/null", O_RDONLY);
+            if (nfd >= 0) {
+                dup2(nfd, STDIN_FILENO);
+                if (nfd > STDERR_FILENO)
+                    close(nfd);
+            }
+
             /* Redirect stdout/stderr */
-            char logpath[600];
-            snprintf(logpath, sizeof(logpath),
-                     "%s/stdout.log", ddir);
             int fd = open(logpath,
                 O_WRONLY | O_CREAT | O_TRUNC,
                 0600);
             if (fd >= 0) {
                 dup2(fd, STDOUT_FILENO);
                 dup2(fd, STDERR_FILENO);
-                close(fd);
+                if (fd > STDERR_FILENO)
+                    close(fd);
             }
 
-            /* Close inherited FDs */
-            for (int f = 3; f < 1024; f++)
-                close(f);
+            /* Close ALL inherited FDs (not just
+               < 1024); loop only if close_range
+               is unavailable */
+            if (close_range(3, ~0U, 0) != 0) {
+                for (int f = 3; f < 65536; f++)
+                    close(f);
+            }
 
-            execl(tor_bin, "tor",
-                  "-f", torrc_path, NULL);
+            execv(tor_bin, targv);
 
             _exit(127);
         }
@@ -313,10 +357,21 @@ int tor_pool_start(int count, int log_target)
     while (time(NULL) - start < TOR_POOL_TIMEOUT) {
         int ready = 0;
 
+        if (__atomic_load_n(&pool_abort, __ATOMIC_ACQUIRE))
+            break;
+
         for (int i = 0; i < pool.count; i++) {
             TorPoolEntry *e = &pool.entries[i];
 
             if (e->ready) {
+                /* T-51: our tor died after it was
+                   ready -> its port is no longer ours */
+                if (e->pid > 0 &&
+                    waitpid(e->pid, NULL, WNOHANG) > 0) {
+                    e->ready = 0;
+                    e->pid = 0;
+                    continue;
+                }
                 ready++;
                 continue;
             }
@@ -335,6 +390,13 @@ int tor_pool_start(int count, int log_target)
                     continue;
                 }
             }
+
+            /* T-32 (interim): only our own, still
+               running tor may become ready; after
+               it exits, whatever listens on the
+               port now is not ours */
+            if (e->pid <= 0)
+                continue;
 
             /* Check if SOCKS5 port is ready */
             if (verify_socks5_port(e->socks_port)) {
@@ -384,7 +446,7 @@ int tor_pool_start(int count, int log_target)
 
     pool.initialized = 1;
 
-    int final_ready = tor_pool_ready_count();
+    int final_ready = tor_pool_ready_count_locked();
 
     gui_post_log(log_target,
         "═══════════════════════════════════");
@@ -406,11 +468,19 @@ int tor_pool_start(int count, int log_target)
     return final_ready;
 }
 
+int tor_pool_start(int count, int log_target)
+{
+    pthread_mutex_lock(&pool_life_mu);
+    int r = tor_pool_start_locked(count, log_target);
+    pthread_mutex_unlock(&pool_life_mu);
+    return r;
+}
+
 /* ────────────────────────────────────────────────────────────
    GET PROXY BY INDEX
    ──────────────────────────────────────────────────────────── */
 
-const char *tor_pool_get_proxy(int index)
+static const char *tor_pool_get_proxy_locked(int index)
 {
     if (!pool.initialized) return NULL;
 
@@ -419,12 +489,21 @@ const char *tor_pool_get_proxy(int index)
     for (int i = 0; i < pool.count; i++) {
         if (pool.entries[i].ready) {
             if (found == index)
-                return pool.entries[i].proxy;
+                return stable_proxy_for(
+                    pool.entries[i].socks_port);
             found++;
         }
     }
 
     return NULL;
+}
+
+const char *tor_pool_get_proxy(int index)
+{
+    pthread_mutex_lock(&pool_life_mu);
+    const char *p = tor_pool_get_proxy_locked(index);
+    pthread_mutex_unlock(&pool_life_mu);
+    return p;
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -433,24 +512,33 @@ const char *tor_pool_get_proxy(int index)
 
 const char *tor_pool_next_proxy(void)
 {
-    if (!pool.initialized) return NULL;
+    pthread_mutex_lock(&pool_life_mu);
+    if (!pool.initialized) {
+        pthread_mutex_unlock(&pool_life_mu);
+        return NULL;
+    }
 
-    int ready = tor_pool_ready_count();
-    if (ready == 0) return NULL;
+    int ready = tor_pool_ready_count_locked();
+    if (ready == 0) {
+        pthread_mutex_unlock(&pool_life_mu);
+        return NULL;
+    }
 
     pthread_mutex_lock(&pool.mutex);
     int idx = pool.next % ready;
     pool.next++;
     pthread_mutex_unlock(&pool.mutex);
 
-    return tor_pool_get_proxy(idx);
+    const char *p = tor_pool_get_proxy_locked(idx);
+    pthread_mutex_unlock(&pool_life_mu);
+    return p;
 }
 
 /* ────────────────────────────────────────────────────────────
    READY COUNT
    ──────────────────────────────────────────────────────────── */
 
-int tor_pool_ready_count(void)
+static int tor_pool_ready_count_locked(void)
 {
     int count = 0;
     for (int i = 0; i < pool.count; i++) {
@@ -460,21 +548,43 @@ int tor_pool_ready_count(void)
     return count;
 }
 
+int tor_pool_ready_count(void)
+{
+    pthread_mutex_lock(&pool_life_mu);
+    int count = tor_pool_ready_count_locked();
+    pthread_mutex_unlock(&pool_life_mu);
+    return count;
+}
+
 /* ────────────────────────────────────────────────────────────
    BUILD ARRAY OF ALL READY PROXY STRINGS
    Returns number of proxies written to out[]
+   The strings are static and never freed or cleared (T-21), so
+   callers may keep the pointers across a pool restart.
    ──────────────────────────────────────────────────────────── */
 
 int tor_pool_get_all_proxies(const char **out,
                              int max_out)
 {
+    pthread_mutex_lock(&pool_life_mu);
     int n = 0;
     for (int i = 0; i < pool.count && n < max_out;
          i++) {
+        TorPoolEntry *e = &pool.entries[i];
+        /* T-51: drop entries whose tor has exited */
+        if (e->ready && e->pid > 0 &&
+            waitpid(e->pid, NULL, WNOHANG) > 0) {
+            e->ready = 0;
+            e->pid = 0;
+        }
         if (pool.entries[i].ready) {
-            out[n++] = pool.entries[i].proxy;
+            const char *p = stable_proxy_for(
+                pool.entries[i].socks_port);
+            if (p)
+                out[n++] = p;
         }
     }
+    pthread_mutex_unlock(&pool_life_mu);
     return n;
 }
 
@@ -482,9 +592,9 @@ int tor_pool_get_all_proxies(const char **out,
    STOP ALL TOR POOL INSTANCES
    ──────────────────────────────────────────────────────────── */
 
-void tor_pool_stop(int log_target)
+static void tor_pool_stop_locked(int log_target)
 {
-    if (!pool.initialized) return;
+    if (!pool.initialized && pool.count == 0) return;
 
     gui_post_log(log_target,
         "Stopping Tor pool (%d instances)...",
@@ -533,4 +643,14 @@ void tor_pool_stop(int log_target)
 
     gui_post_log(log_target,
         "Tor pool stopped");
+}
+
+void tor_pool_stop(int log_target)
+{
+    /* Make a bootstrap in progress give up, then wait for it. */
+    __atomic_store_n(&pool_abort, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&pool_life_mu);
+    tor_pool_stop_locked(log_target);
+    __atomic_store_n(&pool_abort, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&pool_life_mu);
 }

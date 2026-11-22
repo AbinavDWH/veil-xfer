@@ -25,6 +25,7 @@
 #include <signal.h>
 
 #include <gtk/gtk.h>
+#include <glib-unix.h>
 #include <curl/curl.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -37,24 +38,39 @@
 #include "tor_pool.h"
 #include "p2p.h"
 #include "advanced_config.h"
+#include "server.h"
+#include "sub_tor.h"
 
 /* ── Global application state ──────────────────────────────── */
 
 App app;
 
-/* ── Signal handler for clean shutdown ─────────────────────── */
+/* ── SIGINT/SIGTERM → clean shutdown ───────────────────────────
+ * Dispatched from the GLib main loop (g_unix_signal_add), not
+ * from an async signal handler: fprintf/gtk_main_quit are not
+ * async-signal-safe and could deadlock on the GMainContext lock.
+ * The source stays installed, so a second signal while the
+ * cleanup below runs is swallowed and the Tor children still get
+ * stopped. */
 
-static void signal_handler(int sig)
+static gboolean on_quit_signal(gpointer data)
 {
-    (void)sig;
+    (void)data;
     fprintf(stderr, "\n[Veil-Xfer] Shutting down...\n");
     gtk_main_quit();
+    return G_SOURCE_CONTINUE;
 }
 
 /* ── Main ──────────────────────────────────────────────────── */
 
 int main(int argc, char *argv[])
 {
+    /* Private by default: keys, torrc, logs, received and
+       decrypted files must not be created group/world
+       readable (T-35). Must come before anything creates
+       files or directories. */
+    umask(077);
+
     /* Initialize GTK */
     gtk_init(&argc, &argv);
 
@@ -86,8 +102,8 @@ int main(int argc, char *argv[])
     tor_init_circuits();
 
     /* Handle signals */
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
+    g_unix_signal_add(SIGINT, on_quit_signal, NULL);
+    g_unix_signal_add(SIGTERM, on_quit_signal, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     /* Print startup info */
@@ -153,25 +169,29 @@ int main(int argc, char *argv[])
     if (p2p_is_running())
         p2p_stop_sender(LOG_P2P);
 
+    /* 0b. Stop the main server: sub-server Tors, main onion,
+     *     daemons. Returns at once when the server is not
+     *     running (e.g. the window-close path already ran it in
+     *     gui.c). On SIGINT/SIGTERM the widgets still exist, so
+     *     its GTK calls are safe here. */
+    server_stop(LOG_SERVER);
+
+    /* 0c. Sub-server Tors can also run without the server
+     *     ("Start Tor" button), where server_stop() returns
+     *     early. Without this they stay published after exit.
+     *     Idempotent. */
+    sub_tor_stop_all(LOG_SERVER);
+
     /* 1. Stop onion service (kills Tor child process) */
     onion_stop(LOG_SERVER);
 
     /* 2. Stop all sub-server HTTP daemons */
     storage_stop_subservers();
 
-    /* 3. Free heap-allocated sub-server array  ← THIS WAS MISSING */
-    if (app.sub_servers) {
-        free(app.sub_servers);
-        app.sub_servers = NULL;
-        app.num_sub_servers = 0;
-        app.sub_servers_cap = 0;
-    }
-
-    /* 4. Destroy mutexes */
-    pthread_mutex_destroy(&app.file_mutex);
-    pthread_mutex_destroy(&app.circuit_mutex);
-    pthread_mutex_destroy(&app.stored_mutex);
-    pthread_mutex_destroy(&app.subserver_mutex);
+    /* 3./4. Deliberately do NOT free app.sub_servers or destroy
+     *     the mutexes: detached threads (sub_tor_wait,
+     *     onion_setup_thread) may still be using them, and the
+     *     process is about to exit anyway (exit-time UAF). */
 
     tor_pool_stop(LOG_SERVER);
     /* 5. Cleanup curl */

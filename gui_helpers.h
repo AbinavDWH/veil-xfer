@@ -21,7 +21,8 @@
 
 #include "app.h"
 
-void gui_post_log(int target, const char *fmt, ...);
+void gui_post_log(int target, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
 void gui_post_progress(int target, double fraction);
 void gui_post_address(int target, const char *address);
 void gui_post_downloads(int count);

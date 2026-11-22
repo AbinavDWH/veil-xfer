@@ -21,6 +21,8 @@
 #include "advanced_config.h"
 #include "util.h"
 
+#include <limits.h>
+
 /* ── Helpers ───────────────────────────────────────────────── */
 
 static GtkWidget *mkbtn(const char *label,
@@ -56,7 +58,11 @@ static int parse_entry_int(GtkWidget *entry,
             return 0;
     }
 
-    *out = atoi(text);
+    errno = 0;
+    long v = strtol(text, NULL, 10);
+    if (errno || v < INT_MIN || v > INT_MAX)
+        return 0;
+    *out = (int)v;
     return 1;
 }
 
@@ -82,12 +88,12 @@ static void on_apply(GtkButton *b, gpointer u)
             "non-numeric input");
         errors++;
     } else {
-        if (val < 1 || val > 8) {
+        if (val < 1 || val > 64) {
             int clamped =
-                adv_config_clamp(val, 1, 8);
+                adv_config_clamp(val, 1, 64);
             gui_post_log(LOG_ADVANCED,
                 "\xe2\x9a\xa0 Chunks/sub: %d "
-                "out of range [1\xe2\x80\x93" "8], "
+                "out of range [1\xe2\x80\x93" "64], "
                 "clamped to %d",
                 val, clamped);
             val = clamped;
@@ -102,6 +108,37 @@ static void on_apply(GtkButton *b, gpointer u)
         adv_config.chunks_per_sub = val;
         gui_post_log(LOG_ADVANCED,
             "\xe2\x9c\x93 Chunks/sub: %d", val);
+    }
+
+    /* ── Chunk size ──────────────────────── */
+    if (!parse_entry_int(
+            app.adv_chunk_size_entry,
+            512, &val)) {
+        gui_post_log(LOG_ADVANCED,
+            "\xe2\x9c\x97 Chunk size: "
+            "non-numeric input");
+        errors++;
+    } else {
+        if (val < 64 || val > 4096) {
+            int clamped =
+                adv_config_clamp(val, 64, 4096);
+            gui_post_log(LOG_ADVANCED,
+                "\xe2\x9a\xa0 Chunk size: %d "
+                "out of range [64\xe2\x80\x93" "4096]KB, "
+                "clamped to %d",
+                val, clamped);
+            val = clamped;
+            char buf[16];
+            snprintf(buf, sizeof(buf),
+                     "%d", val);
+            gtk_entry_set_text(
+                GTK_ENTRY(
+                    app.adv_chunk_size_entry),
+                buf);
+        }
+        adv_config.chunk_size_kb = val;
+        gui_post_log(LOG_ADVANCED,
+            "\xe2\x9c\x93 Chunk size: %dKB", val);
     }
 
     /* ── Retry timeout ────────────────────── */
@@ -248,11 +285,13 @@ static void on_apply(GtkButton *b, gpointer u)
             "successfully");
         gui_post_log(LOG_ADVANCED,
             "  chunks/sub=%d  "
+            "chunk_size=%dKB  "
             "timeout=%ds  "
             "retries=%d  "
             "threads=%s  "
             "stagger=%dms",
             adv_config.chunks_per_sub,
+            adv_config.chunk_size_kb,
             adv_config.retry_timeout_sec,
             adv_config.max_retries,
             adv_config.download_threads == 0
@@ -280,6 +319,9 @@ static void on_reset(GtkButton *b, gpointer u)
     gtk_entry_set_text(
         GTK_ENTRY(app.adv_chunks_per_sub_entry),
         "1");
+    gtk_entry_set_text(
+        GTK_ENTRY(app.adv_chunk_size_entry),
+        "512");
     gtk_entry_set_text(
         GTK_ENTRY(app.adv_retry_timeout_entry),
         "60");
@@ -400,10 +442,12 @@ GtkWidget *gui_build_advanced_page(void)
         chunk_title, FALSE, FALSE, 0);
 
     GtkWidget *chunk_desc = gtk_label_new(
-        "Pack multiple chunks per sub-server. "
-        "Value of 1 = standard round-robin, "
-        "2\xe2\x80\x93" "8 = group N consecutive "
-        "chunks on the same sub-server.");
+        "Configure chunk size and distribution. "
+        "Chunks/Sub: 1 = standard round-robin, "
+        "2\xe2\x80\x93" "64 = group N consecutive "
+        "chunks on the same sub-server. "
+        "Chunk Size: bytes per chunk "
+        "(64\xe2\x80\x93" "4096 KB).");
     gtk_style_context_add_class(
         gtk_widget_get_style_context(chunk_desc),
         "dim-text");
@@ -427,9 +471,19 @@ GtkWidget *gui_build_advanced_page(void)
 
     make_setting_row(cg, 0,
         "Chunks/Sub:",
-        "Range: 1\xe2\x80\x93" "8",
+        "Range: 1\xe2\x80\x93" "64",
         buf_cps, 4,
         &app.adv_chunks_per_sub_entry);
+
+    char buf_csz[8];
+    snprintf(buf_csz, sizeof(buf_csz), "%d",
+        adv_config.chunk_size_kb);
+
+    make_setting_row(cg, 1,
+        "Chunk Size:",
+        "64\xe2\x80\x93" "4096 KB",
+        buf_csz, 6,
+        &app.adv_chunk_size_entry);
 
     gtk_box_pack_start(GTK_BOX(chunk_box),
         cg, FALSE, FALSE, 0);

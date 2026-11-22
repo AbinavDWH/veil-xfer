@@ -91,9 +91,39 @@ static void on_add(GtkButton *b, gpointer u)
             snprintf(dst, sizeof(dst),
                      "%s/%s.enc", VAULT_DIR, bn);
 
-            /* Ensure RSA keys exist */
-            if (!file_exists(RSA_PUB_FILE))
-                gen_rsa_keys_to_file(RSA_PUB_FILE, RSA_PRIV_FILE);
+            /* Never clobber an existing vault entry with the same name */
+            if (file_exists(dst)) {
+                gui_post_log(LOG_VAULT,
+                    "Already in vault: %s (delete it first)", bn);
+                g_free(src);
+                gtk_widget_destroy(dlg);
+                return;
+            }
+
+            /* Ensure RSA keys exist (T-38). Generate a pair only when
+               there is no private key: regenerating over an existing one
+               would orphan every vault file. A missing public key is
+               rebuilt from the private key. */
+            int key_rc = 0;
+            if (!file_exists(RSA_PRIV_FILE)) {
+                key_rc = gen_rsa_keys_to_file(RSA_PUB_FILE, RSA_PRIV_FILE);
+                if (key_rc != 0)
+                    gui_post_log(LOG_VAULT, "Key generation failed");
+            } else if (!file_exists(RSA_PUB_FILE)) {
+                key_rc = rebuild_pub_from_priv(RSA_PUB_FILE, RSA_PRIV_FILE);
+                if (key_rc != 0)
+                    gui_post_log(LOG_VAULT,
+                        "Public key missing and could not be rebuilt "
+                        "from %s", RSA_PRIV_FILE);
+                else
+                    gui_post_log(LOG_VAULT,
+                        "Public key was missing: rebuilt from the private key");
+            }
+            if (key_rc != 0) {
+                g_free(src);
+                gtk_widget_destroy(dlg);
+                return;
+            }
 
             gui_post_log(LOG_VAULT, "Encrypting: %s", bn);
 
@@ -143,6 +173,8 @@ static void on_export(GtkButton *b, gpointer u)
 
     gtk_file_chooser_set_current_name(
         GTK_FILE_CHOOSER(dlg), suggested);
+    gtk_file_chooser_set_do_overwrite_confirmation(
+        GTK_FILE_CHOOSER(dlg), TRUE);
 
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
         char *dst = gtk_file_chooser_get_filename(

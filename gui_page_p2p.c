@@ -21,6 +21,21 @@
 #include "p2p.h"
 #include "util.h"
 
+#include <limits.h>
+
+/* strtol-based parse: the whole string must be a number in [lo, hi] */
+static int parse_int(const char *s, long lo, long hi, int *out)
+{
+    if (!s || !*s) return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < lo || v > hi)
+        return 0;
+    *out = (int)v;
+    return 1;
+}
+
 static GtkWidget *mkbtn(const char *label,
                         const char *cls)
 {
@@ -58,8 +73,9 @@ static void on_p2p_start(GtkButton *b, gpointer u)
     const char *subs_str = gtk_entry_get_text(
         GTK_ENTRY(app.p2p_send_subs_entry));
     int num_subs = 16;
-    if (subs_str && *subs_str)
-        num_subs = atoi(subs_str);
+    if (subs_str && *subs_str &&
+        !parse_int(subs_str, 1, 128, &num_subs))
+        num_subs = 0;    /* invalid: rejected by the range check below */
     if (num_subs < 1 || num_subs > 128) {
         gui_post_log(LOG_P2P,
             "Sub-servers must be 1–128");
@@ -67,14 +83,23 @@ static void on_p2p_start(GtkButton *b, gpointer u)
         return;
     }
 
+    /* T-29A: Start stays insensitive until Stop. The buttons
+       follow the backend (p2p_is_running() is 1 while a setup
+       thread is live), so a refused start re-enables Start. */
+    gtk_widget_set_sensitive(
+        app.p2p_start_btn, FALSE);
+
     gui_post_progress(LOG_P2P, 0.0);
     p2p_start_sender(filepath, password,
                      num_subs, LOG_P2P);
+    /* Backend has its own copy; don't keep the password in the widget */
+    gtk_entry_set_text(GTK_ENTRY(app.p2p_send_password_entry), "");
 
+    int live = p2p_is_running();
     gtk_widget_set_sensitive(
-        app.p2p_start_btn, FALSE);
+        app.p2p_start_btn, !live);
     gtk_widget_set_sensitive(
-        app.p2p_stop_btn, TRUE);
+        app.p2p_stop_btn, live);
 
     g_free(filepath);
 }
@@ -122,6 +147,8 @@ static void on_p2p_recv(GtkButton *b, gpointer u)
     gui_post_progress(LOG_P2P, 0.0);
 
     p2p_receive_file(addr, password, LOG_P2P);
+    /* Backend has its own copy; don't keep the password in the widget */
+    gtk_entry_set_text(GTK_ENTRY(app.p2p_recv_password_entry), "");
 }
 
 /* ── Build page ────────────────────────────────────────────── */

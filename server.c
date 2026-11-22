@@ -34,10 +34,15 @@
 typedef struct { Buf buf; } ServerConn;
 typedef struct { char address[256]; } OnionAddrUpdate;
 
-/* ── Rate limiting (per-IP brute-force protection) ─────────── */
+/* ── Rate limiting (per-file-id brute-force protection) ──────
+   Keyed on the target file_id, not the client IP: behind Tor every
+   client is 127.0.0.1, so an IP key gave a global lockout and let an
+   attacker reset it with a successful download of their own file.
+   An attempt is counted BEFORE the KDF runs (no check/record TOCTOU)
+   and only a correct password clears that file's entry. */
 
 typedef struct {
-    char     ip[64];
+    char     ip[FILE_ID_HEX_LEN + 1];   /* key: file_id */
     int      fail_count;
     time_t   last_fail;
     time_t   lockout_until;
@@ -46,36 +51,15 @@ typedef struct {
 static RateEntry rate_table[MAX_RATE_ENTRIES];
 static pthread_mutex_t rate_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static int rate_limit_check(const char *ip)
+/* Atomically: refuse if locked out, else count this attempt.
+   Returns -1 if locked out, 0 if the attempt may proceed. */
+static int rate_limit_check_and_count(const char *ip)
 {
     pthread_mutex_lock(&rate_mutex);
     time_t now = time(NULL);
-    for (int i = 0; i < MAX_RATE_ENTRIES; i++) {
-        if (rate_table[i].ip[0] &&
-            strcmp(rate_table[i].ip, ip) == 0) {
-            if (rate_table[i].lockout_until > now) {
-                pthread_mutex_unlock(&rate_mutex);
-                return -1; /* locked out */
-            }
-            if (rate_table[i].lockout_until &&
-                rate_table[i].lockout_until <= now) {
-                rate_table[i].fail_count = 0;
-                rate_table[i].lockout_until = 0;
-            }
-            break;
-        }
-    }
-    pthread_mutex_unlock(&rate_mutex);
-    return 0;
-}
-
-static void rate_limit_record_fail(const char *ip)
-{
-    pthread_mutex_lock(&rate_mutex);
-    time_t now = time(NULL);
-    int slot = -1;
-    int oldest = 0;
-    time_t oldest_time = now + 1;
+    int slot = -1, free_slot = -1;
+    int oldest = -1, oldest_any = 0;
+    time_t oldest_time = now + 1, oldest_any_time = now + 1;
 
     for (int i = 0; i < MAX_RATE_ENTRIES; i++) {
         if (rate_table[i].ip[0] &&
@@ -83,17 +67,35 @@ static void rate_limit_record_fail(const char *ip)
             slot = i;
             break;
         }
-        if (!rate_table[i].ip[0] && slot < 0)
-            slot = i;
-        if (rate_table[i].last_fail < oldest_time) {
+        if (!rate_table[i].ip[0]) {
+            if (free_slot < 0) free_slot = i;
+            continue;
+        }
+        if (rate_table[i].last_fail < oldest_any_time) {
+            oldest_any_time = rate_table[i].last_fail;
+            oldest_any = i;
+        }
+        /* never evict an entry that is currently locked out */
+        if (rate_table[i].lockout_until <= now &&
+            rate_table[i].last_fail < oldest_time) {
             oldest_time = rate_table[i].last_fail;
             oldest = i;
         }
     }
-    if (slot < 0) slot = oldest;
 
-    if (!rate_table[slot].ip[0] ||
-        strcmp(rate_table[slot].ip, ip) != 0) {
+    if (slot >= 0) {
+        if (rate_table[slot].lockout_until > now) {
+            pthread_mutex_unlock(&rate_mutex);
+            return -1; /* locked out */
+        }
+        if (rate_table[slot].lockout_until &&
+            rate_table[slot].lockout_until <= now) {
+            rate_table[slot].fail_count = 0;
+            rate_table[slot].lockout_until = 0;
+        }
+    } else {
+        slot = (free_slot >= 0) ? free_slot :
+               (oldest >= 0) ? oldest : oldest_any;
         memset(&rate_table[slot], 0, sizeof(RateEntry));
         strncpy(rate_table[slot].ip, ip, sizeof(rate_table[slot].ip) - 1);
     }
@@ -105,6 +107,7 @@ static void rate_limit_record_fail(const char *ip)
         rate_table[slot].lockout_until = now + RATE_LIMIT_LOCKOUT_SEC;
 
     pthread_mutex_unlock(&rate_mutex);
+    return 0;
 }
 
 static void rate_limit_clear(const char *ip)
@@ -120,6 +123,22 @@ static void rate_limit_clear(const char *ip)
     pthread_mutex_unlock(&rate_mutex);
 }
 
+/* Unknown ids never reach the KDF, so they get no rate entry (keeps
+   bogus ids from evicting real entries). */
+static int stored_file_known(const char *fid)
+{
+    int found = 0;
+    pthread_mutex_lock(&app.stored_mutex);
+    for (int i = 0; i < app.stored_file_count; i++) {
+        if (strcmp(app.stored_files[i].file_id, fid) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&app.stored_mutex);
+    return found;
+}
+
 /* ── Strict hex file ID validation ─────────────────────────── */
 
 static int validate_file_id_hex(const char *fid)
@@ -127,9 +146,10 @@ static int validate_file_id_hex(const char *fid)
     if (!fid) return -1;
     for (int i = 0; i < FILE_ID_HEX_LEN; i++) {
         char c = fid[i];
+        /* lower-case only: ids are bytes_to_hex output, and storage.c
+           rejects upper case (one canonical spelling per id) */
         if (!((c >= '0' && c <= '9') ||
-              (c >= 'a' && c <= 'f') ||
-              (c >= 'A' && c <= 'F')))
+              (c >= 'a' && c <= 'f')))
             return -1;
     }
     if (fid[FILE_ID_HEX_LEN] != '\0')
@@ -145,34 +165,6 @@ static void add_security_headers(struct MHD_Response *r)
     MHD_add_response_header(r, "X-Frame-Options", "DENY");
     MHD_add_response_header(r, "Cache-Control", "no-store");
     MHD_add_response_header(r, "X-Robots-Tag", "noindex, nofollow");
-}
-
-/* ── Get client IP from connection ─────────────────────────── */
-
-static const char *get_client_ip(
-    struct MHD_Connection *conn,
-    char *buf, size_t bufsz)
-{
-    const union MHD_ConnectionInfo *ci =
-        MHD_get_connection_info(conn,
-            MHD_CONNECTION_INFO_CLIENT_ADDRESS);
-    if (ci && ci->client_addr) {
-        struct sockaddr *sa = ci->client_addr;
-        if (sa->sa_family == AF_INET) {
-            inet_ntop(AF_INET,
-                &((struct sockaddr_in *)sa)->sin_addr,
-                buf, (socklen_t)bufsz);
-            return buf;
-        } else if (sa->sa_family == AF_INET6) {
-            inet_ntop(AF_INET6,
-                &((struct sockaddr_in6 *)sa)->sin6_addr,
-                buf, (socklen_t)bufsz);
-            return buf;
-        }
-    }
-    strncpy(buf, "unknown", bufsz - 1);
-    buf[bufsz - 1] = '\0';
-    return buf;
 }
 
 static gboolean update_onion_label(gpointer data)
@@ -195,15 +187,45 @@ static gboolean update_onion_label(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/* Run generation (T-29B / M1-12). onion_setup_thread is detached and
+   its waits (onion_wait_for_address, sub_tor_wait) do not observe Stop,
+   so server_stop cannot join it without freezing the GTK thread for
+   minutes. Instead server_stop bumps the generation: a thread from a
+   stopped run never starts sub-server Tor, and stops any it launched
+   while Stop was in progress. */
+static pthread_mutex_t onion_gen_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned onion_gen = 0;
+
+typedef struct { int log_target; unsigned gen; } OnionSetupArg;
+
+static unsigned onion_gen_get(void)
+{
+    pthread_mutex_lock(&onion_gen_mu);
+    unsigned g = onion_gen;
+    pthread_mutex_unlock(&onion_gen_mu);
+    return g;
+}
+
 static void *onion_setup_thread(void *arg)
 {
-    int lt = *(int *)arg;
-    free(arg);
+    OnionSetupArg *oa = arg;
+    int lt = oa->log_target;
+    unsigned gen = oa->gen;
+    free(oa);
 
     int rc = onion_wait_for_address(
         ONION_TIMEOUT_SEC, lt);
 
-    if (rc == 0) {
+    if (onion_gen_get() != gen)
+        return NULL;    /* server stopped meanwhile */
+    if (rc != 0) {
+        gui_post_log(lt,
+            "Main onion not ready — "
+            "sub-server Tor not started");
+        return NULL;
+    }
+
+    {
         const char *addr =
             onion_get_full_address();
         if (addr) {
@@ -223,11 +245,13 @@ static void *onion_setup_thread(void *arg)
 
             OnionAddrUpdate *u =
                 malloc(sizeof(*u));
-            strncpy(u->address, addr,
-                sizeof(u->address) - 1);
-            u->address[
-                sizeof(u->address) - 1] = 0;
-            g_idle_add(update_onion_label, u);
+            if (u) {
+                strncpy(u->address, addr,
+                    sizeof(u->address) - 1);
+                u->address[
+                    sizeof(u->address) - 1] = 0;
+                g_idle_add(update_onion_label, u);
+            }
         }
     }
 
@@ -236,6 +260,19 @@ static void *onion_setup_thread(void *arg)
         "sub-server (1-2 minutes)...");
 
     int ready = sub_tor_start_selected(app.user_tor_count, lt);
+
+    if (onion_gen_get() != gen) {
+        /* Stop ran while sub-server Tor was launching: anything
+           started after its sub_tor_stop_all is still published.
+           If a new run has started since, it owns them. */
+        if (!app.server_running) {
+            gui_post_log(lt,
+                "Server stopped during Tor setup — "
+                "stopping sub-server Tor");
+            sub_tor_stop_all(lt);
+        }
+        return NULL;
+    }
 
     if (ready > 0) {
         gui_post_log(lt,
@@ -254,13 +291,12 @@ static void *onion_setup_thread(void *arg)
 static int request_is_remote(
     struct MHD_Connection *conn)
 {
-    const char *host = MHD_lookup_connection_value(
-        conn, MHD_HEADER_KIND, "Host");
-
-    if (host && strstr(host, ".onion"))
-        return 1;
-
-    return 0;
+    (void)conn;
+    /* The main daemon binds 127.0.0.1 only and is published via Tor,
+       so every request must be treated as remote. The client-controlled
+       Host header must never select a LAN listing (that leaked the
+       host's real IP to any onion client sending "Host: x"). */
+    return 1;
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -288,8 +324,11 @@ static int parse_download_request(
 
     size_t poff = FILE_ID_HEX_LEN + 1;
     size_t plen = len - poff;
+    /* Reject rather than truncate: a truncated password can never
+       match the verifier (derived client-side from the full one) and
+       would only cost a KDF run. */
     if (plen > password_max - 1)
-        plen = password_max - 1;
+        return -1;
 
     memcpy(password_out, data + poff, plen);
     password_out[plen] = '\0';
@@ -300,6 +339,28 @@ static int parse_download_request(
 /* ────────────────────────────────────────────────────────────
    MAIN HTTP HANDLER
    ──────────────────────────────────────────────────────────── */
+
+/* Request body could not be buffered (buf_add failed): same teardown
+   as the 413 path, never parse a partial body. libmicrohttpd 1.0
+   refuses a response queued mid-body, so this (like the 413 path)
+   normally returns MHD_NO and the connection is closed. */
+static enum MHD_Result reply_body_oom(
+    struct MHD_Connection *conn, void **con_cls)
+{
+    ServerConn *sc = *con_cls;
+    buf_free(&sc->buf);
+    free(sc);
+    *con_cls = NULL;
+    const char *e = "{\"error\":\"out of memory\"}\n";
+    struct MHD_Response *r =
+        MHD_create_response_from_buffer(
+            strlen(e), (void *)e, MHD_RESPMEM_PERSISTENT);
+    if (!r) return MHD_NO;
+    MHD_add_response_header(r, "Content-Type", "application/json");
+    enum MHD_Result rv = MHD_queue_response(conn, 500, r);
+    MHD_destroy_response(r);
+    return rv;
+}
 
 static enum MHD_Result main_handler(
     void *cls, struct MHD_Connection *conn,
@@ -328,6 +389,7 @@ static enum MHD_Result main_handler(
 
         if (!*con_cls) {
             ServerConn *sc = calloc(1, sizeof(*sc));
+            if (!sc) return MHD_NO;
             buf_init(&sc->buf);
             *con_cls = sc;
             return MHD_YES;
@@ -349,7 +411,8 @@ static enum MHD_Result main_handler(
                 MHD_destroy_response(r);
                 return rv;
             }
-            buf_add(&sc->buf, upload_data, *upload_data_size);
+            if (buf_add(&sc->buf, upload_data, *upload_data_size) != 0)
+                return reply_body_oom(conn, con_cls);
             *upload_data_size = 0;
             return MHD_YES;
         }
@@ -372,6 +435,9 @@ static enum MHD_Result main_handler(
             resp = resp_buf;
             status = 200;
             gui_post_uploads(app.upload_count);
+        } else if (rc == PROTO_ERR_CONFLICT) {
+            resp = "{\"status\":\"error\",\"detail\":\"file id conflict\"}\n";
+            status = 409;
         } else {
             resp = "{\"status\":\"error\"}\n";
             status = 500;
@@ -394,6 +460,7 @@ static enum MHD_Result main_handler(
 
         if (!*con_cls) {
             ServerConn *sc = calloc(1, sizeof(*sc));
+            if (!sc) return MHD_NO;
             buf_init(&sc->buf);
             *con_cls = sc;
             return MHD_YES;
@@ -415,7 +482,8 @@ static enum MHD_Result main_handler(
                 MHD_destroy_response(r);
                 return rv;
             }
-            buf_add(&sc->buf, upload_data, *upload_data_size);
+            if (buf_add(&sc->buf, upload_data, *upload_data_size) != 0)
+                return reply_body_oom(conn, con_cls);
             *upload_data_size = 0;
             return MHD_YES;
         }
@@ -444,11 +512,10 @@ static enum MHD_Result main_handler(
         free(sc);
         *con_cls = NULL;
 
-        /* Rate limiting check */
-        char client_ip[64];
-        get_client_ip(conn, client_ip, sizeof(client_ip));
-        if (rate_limit_check(client_ip) != 0) {
-            gui_post_log(LOG_SERVER, "Rate limited: %s", client_ip);
+        /* Rate limiting: per file_id, attempt counted before the KDF */
+        int counted = stored_file_known(file_id);
+        if (counted && rate_limit_check_and_count(file_id) != 0) {
+            gui_post_log(LOG_SERVER, "Rate limited: %.16s...", file_id);
             secure_wipe(password, sizeof(password));
             const char *e = "{\"error\":\"rate_limited\"}\n";
             struct MHD_Response *r =
@@ -470,7 +537,7 @@ static enum MHD_Result main_handler(
         secure_wipe(password, sizeof(password));
 
         if (rc == 0) {
-            rate_limit_clear(client_ip);
+            if (counted) rate_limit_clear(file_id);
             char sz[64];
             human_size(response.len, sz, sizeof(sz));
             gui_post_log(LOG_SERVER, "Sending %s to client", sz);
@@ -493,7 +560,6 @@ static enum MHD_Result main_handler(
         buf_free(&response);
 
         gui_post_log(LOG_SERVER, "Download DENIED for %.16s...", file_id);
-        rate_limit_record_fail(client_ip);
 
         const char *err = "{\"error\":\"access_denied\"}\n";
 
@@ -527,11 +593,9 @@ static enum MHD_Result main_handler(
     if (strcmp(method, "GET") == 0 &&
         strcmp(url, "/servers") == 0) {
 
-        int remote = request_is_remote(conn);
+        int remote = request_is_remote(conn);   /* always 1 */
         Buf list;
         buf_init(&list);
-        char lan_ip[256];
-        get_primary_ip(lan_ip, sizeof(lan_ip));
         int listed = 0;
 
         pthread_mutex_lock(&app.subserver_mutex);
@@ -539,14 +603,9 @@ static enum MHD_Result main_handler(
             SubServer *ss = &app.sub_servers[i];
             if (!ss->active) continue;
             char line[512];
-            if (remote) {
-                if (ss->tor_ready && ss->onion_addr[0]) {
-                    snprintf(line, sizeof(line), "%s:80\n", ss->onion_addr);
-                    buf_add(&list, line, strlen(line));
-                    listed++;
-                }
-            } else {
-                snprintf(line, sizeof(line), "%s:%d\n", lan_ip, ss->port);
+            /* Only Tor addresses are ever listed (no LAN ip:port). */
+            if (ss->tor_ready && ss->onion_addr[0]) {
+                snprintf(line, sizeof(line), "%s:80\n", ss->onion_addr);
                 buf_add(&list, line, strlen(line));
                 listed++;
             }
@@ -581,10 +640,12 @@ static enum MHD_Result main_handler(
     }
 
     if (strcmp(method, "POST") == 0 &&
-        strncmp(url, "/upload-parallel", 16) == 0) {
+        (strcmp(url, "/upload-parallel") == 0 ||
+         strncmp(url, "/upload-parallel/", 17) == 0)) {
 
         if (!*con_cls) {
             ServerConn *sc = calloc(1, sizeof(*sc));
+            if (!sc) return MHD_NO;
             buf_init(&sc->buf);
             *con_cls = sc;
             return MHD_YES;
@@ -606,7 +667,8 @@ static enum MHD_Result main_handler(
                 MHD_destroy_response(r);
                 return rv;
             }
-            buf_add(&sc->buf, upload_data, *upload_data_size);
+            if (buf_add(&sc->buf, upload_data, *upload_data_size) != 0)
+                return reply_body_oom(conn, con_cls);
             *upload_data_size = 0;
             return MHD_YES;
         }
@@ -623,8 +685,7 @@ static enum MHD_Result main_handler(
                 for (size_t vi = 0; vi < fid_len; vi++) {
                     char ch = fid_str[vi];
                     if (!((ch >= '0' && ch <= '9') ||
-                          (ch >= 'a' && ch <= 'f') ||
-                          (ch >= 'A' && ch <= 'F'))) {
+                          (ch >= 'a' && ch <= 'f'))) {   /* lower only */
                         valid_hex = 0;
                         break;
                     }
@@ -657,6 +718,12 @@ static enum MHD_Result main_handler(
             gui_post_uploads(app.upload_count);
             gui_post_log(LOG_SERVER,
                 "\xE2\x9C\x93 Parallel metadata stored: %s", file_id);
+        } else if (rc == PROTO_ERR_CONFLICT) {
+            snprintf(resp_buf, sizeof(resp_buf),
+                "{\"status\":\"error\",\"detail\":\"file id conflict\"}\n");
+            resp = resp_buf;
+            status = 409;
+            gui_post_log(LOG_SERVER, "Parallel metadata REJECTED (id conflict)");
         } else {
             snprintf(resp_buf, sizeof(resp_buf),
                 "{\"status\":\"error\",\"detail\":\"metadata parse failed\"}\n");
@@ -683,6 +750,7 @@ static enum MHD_Result main_handler(
 
         if (!*con_cls) {
             ServerConn *sc = calloc(1, sizeof(*sc));
+            if (!sc) return MHD_NO;
             buf_init(&sc->buf);
             *con_cls = sc;
             return MHD_YES;
@@ -704,7 +772,8 @@ static enum MHD_Result main_handler(
                 MHD_destroy_response(r);
                 return rv;
             }
-            buf_add(&sc->buf, upload_data, *upload_data_size);
+            if (buf_add(&sc->buf, upload_data, *upload_data_size) != 0)
+                return reply_body_oom(conn, con_cls);
             *upload_data_size = 0;
             return MHD_YES;
         }
@@ -732,11 +801,10 @@ static enum MHD_Result main_handler(
         free(sc);
         *con_cls = NULL;
 
-        /* Rate limiting check */
-        char client_ip[64];
-        get_client_ip(conn, client_ip, sizeof(client_ip));
-        if (rate_limit_check(client_ip) != 0) {
-            gui_post_log(LOG_SERVER, "Rate limited: %s", client_ip);
+        /* Rate limiting: per file_id, attempt counted before the KDF */
+        int counted = stored_file_known(file_id);
+        if (counted && rate_limit_check_and_count(file_id) != 0) {
+            gui_post_log(LOG_SERVER, "Rate limited: %.16s...", file_id);
             secure_wipe(password, sizeof(password));
             const char *e = "{\"error\":\"rate_limited\"}\n";
             struct MHD_Response *r =
@@ -759,7 +827,7 @@ static enum MHD_Result main_handler(
         secure_wipe(password, sizeof(password));
 
         if (rc == 0) {
-            rate_limit_clear(client_ip);
+            if (counted) rate_limit_clear(file_id);
             char sz[64];
             human_size(response.len, sz, sizeof(sz));
             gui_post_log(LOG_SERVER,
@@ -781,8 +849,6 @@ static enum MHD_Result main_handler(
         }
 
         buf_free(&response);
-
-        rate_limit_record_fail(client_ip);
 
         const char *err = "{\"error\":\"access_denied\"}\n";
 
@@ -806,26 +872,56 @@ static enum MHD_Result main_handler(
     return rv;
 }
 
+/* Frees per-connection state when MHD ends a request that the
+   handler did not finish (client abort, timeout, daemon stop).
+   Every handler path that frees sc sets *con_cls = NULL first. */
+static void request_completed(
+    void *cls, struct MHD_Connection *conn,
+    void **con_cls, enum MHD_RequestTerminationCode toe)
+{
+    (void)cls; (void)conn; (void)toe;
+    ServerConn *sc = *con_cls;
+    if (sc) {
+        buf_free(&sc->buf);
+        free(sc);
+        *con_cls = NULL;
+    }
+}
+
 /* ────────────────────────────────────────────────────────────
    SERVER START
    ──────────────────────────────────────────────────────────── */
 
-void server_start(int log_target)
+int server_start(int log_target)
 {
     if (app.server_running) {
         gui_post_log(log_target,
             "Already running");
-        return;
+        return 0;
     }
 
     storage_init();
 
-    if (!file_exists(RSA_PUB_FILE) ||
-        !file_exists(RSA_PRIV_FILE)) {
+    /* T-38: generate a pair only when there is no private key;
+       never regenerate over an existing one (it would orphan
+       every vault file). A missing public key is rebuilt. */
+    if (!file_exists(RSA_PRIV_FILE)) {
         gui_post_log(log_target,
             "Generating RSA-4096...");
-        gen_rsa_keys_to_file(RSA_PUB_FILE,
-                             RSA_PRIV_FILE);
+        if (gen_rsa_keys_to_file(RSA_PUB_FILE,
+                                 RSA_PRIV_FILE) != 0)
+            gui_post_log(log_target,
+                "RSA key generation failed");
+    } else if (!file_exists(RSA_PUB_FILE)) {
+        if (rebuild_pub_from_priv(RSA_PUB_FILE,
+                                  RSA_PRIV_FILE) != 0)
+            gui_post_log(log_target,
+                "Public key missing and could not be "
+                "rebuilt from %s", RSA_PRIV_FILE);
+        else
+            gui_post_log(log_target,
+                "Public key was missing: rebuilt "
+                "from the private key");
     }
 
     storage_load_all_meta(log_target);
@@ -849,15 +945,17 @@ void server_start(int log_target)
         MHD_OPTION_CONNECTION_TIMEOUT,
         (unsigned int)300,
         MHD_OPTION_CONNECTION_MEMORY_LIMIT,
-        (size_t)(512 * 1024 * 1024),
+        (size_t)(256 * 1024),   /* bodies are buffered by the handler */
         MHD_OPTION_SOCK_ADDR,
         (struct sockaddr *)&bind_addr,
+        MHD_OPTION_NOTIFY_COMPLETED,
+        &request_completed, NULL,
         MHD_OPTION_END);
 
     if (!app.server_daemon) {
         gui_post_log(log_target,
             "Cannot bind port %d", SERVER_PORT);
-        return;
+        return -1;
     }
 
     app.server_running = 1;
@@ -886,16 +984,25 @@ void server_start(int log_target)
     int rc = onion_start(SERVER_PORT, log_target);
 
     if (rc == 0) {
-        int *lt = malloc(sizeof(int));
-        *lt = log_target;
+        OnionSetupArg *oa = malloc(sizeof(*oa));
         pthread_t t;
-        pthread_create(&t, NULL,
-                       onion_setup_thread, lt);
-        pthread_detach(t);
+        if (oa) {
+            oa->log_target = log_target;
+            oa->gen = onion_gen_get();
+        }
+        if (oa && pthread_create(&t, NULL,
+                                 onion_setup_thread, oa) == 0) {
+            pthread_detach(t);
+        } else {
+            free(oa);
+            gui_post_log(log_target,
+                "Cannot start Tor setup thread");
+        }
     } else {
         gui_post_log(log_target,
             "Tor unavailable — LAN-only");
     }
+    return 0;
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -905,6 +1012,12 @@ void server_start(int log_target)
 void server_stop(int log_target)
 {
     if (!app.server_running) return;
+
+    /* Retire this run's onion_setup_thread before anything is torn
+       down, so it cannot start sub-server Tor after Stop. */
+    pthread_mutex_lock(&onion_gen_mu);
+    onion_gen++;
+    pthread_mutex_unlock(&onion_gen_mu);
 
     sub_tor_stop_all(log_target);
     onion_stop(log_target);

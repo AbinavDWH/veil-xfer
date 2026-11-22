@@ -66,6 +66,8 @@ static void on_send(GtkButton *b, gpointer u)
     gui_post_progress(LOG_SEND, 0.0);
 
     client_upload_file(filepath, addr, password);
+    /* Backend has its own copy; don't keep the password in the widget */
+    gtk_entry_set_text(GTK_ENTRY(app.send_password_entry), "");
     g_free(filepath);
 }
 

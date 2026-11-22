@@ -19,6 +19,7 @@
 #include "protocol.h"
 #include "storage.h"
 #include "gui_helpers.h"
+#include "advanced_config.h"
 
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
@@ -56,6 +57,124 @@ static void *retrieve_worker(void *arg)
 }
 
 /* ──────────────────────────────────────────────────────────────
+ * SERVER-SIDE KDF CONCURRENCY CAP
+ * Each /download* runs a 1M-iteration PBKDF2 for an unauthenticated
+ * client; cap how many run at once so guesses cannot saturate CPU.
+ * ────────────────────────────────────────────────────────────── */
+
+#define SERVER_KDF_MAX  3
+
+static pthread_mutex_t kdf_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  kdf_cv = PTHREAD_COND_INITIALIZER;
+static int             kdf_inflight = 0;
+
+static int server_derive_key(const char *password,
+                             const unsigned char *salt,
+                             unsigned char *key)
+{
+    pthread_mutex_lock(&kdf_mu);
+    while (kdf_inflight >= SERVER_KDF_MAX)
+        pthread_cond_wait(&kdf_cv, &kdf_mu);
+    kdf_inflight++;
+    pthread_mutex_unlock(&kdf_mu);
+
+    int rc = password_derive_key(password, salt, SALT_LEN,
+                                 key, AES_KEY_LEN);
+
+    pthread_mutex_lock(&kdf_mu);
+    kdf_inflight--;
+    pthread_cond_signal(&kdf_cv);
+    pthread_mutex_unlock(&kdf_mu);
+    return rc;
+}
+
+/* ──────────────────────────────────────────────────────────────
+ * FILE-ID CONFLICT CHECK (caller holds app.stored_mutex)
+ * On-disk names use only the first 16 hex chars of the id
+ * (storage.c), so two ids sharing that prefix alias the same chunk
+ * directory and .meta file. Returns the index of the conflicting
+ * entry, or -1. *exact is set when the full id matches.
+ * ────────────────────────────────────────────────────────────── */
+
+#define FILE_ID_DISK_LEN  16
+
+static int stored_id_conflict_locked(const char *fid, int *exact)
+{
+    *exact = 0;
+    for (int i = 0; i < app.stored_file_count; i++) {
+        if (strncmp(app.stored_files[i].file_id, fid,
+                    FILE_ID_DISK_LEN) == 0) {
+            *exact = (strcmp(app.stored_files[i].file_id, fid) == 0);
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* ──────────────────────────────────────────────────────────────
+ * FILE NAME SANITIZATION (wire-supplied names)
+ * No path separators, no control bytes (log forging / terminal
+ * escapes), no leading dot, bounded length, never empty.
+ * `name` must have room for at least 13 bytes.
+ * ────────────────────────────────────────────────────────────── */
+
+#define SAFE_NAME_MAX  200
+
+static void sanitize_filename(char *name)
+{
+    for (char *x = name; *x; x++)
+        if (*x == '/' || *x == '\\' ||
+            (unsigned char)*x < 0x20 || *x == 0x7f)
+            *x = '_';
+    if (strlen(name) > SAFE_NAME_MAX) {
+        size_t cut = SAFE_NAME_MAX;
+        /* do not split a UTF-8 sequence */
+        while (cut > 0 && ((unsigned char)name[cut] & 0xC0) == 0x80)
+            cut--;
+        name[cut] = '\0';
+    }
+    if (name[0] == '.')
+        name[0] = '_';
+    if (name[0] == '\0')
+        strcpy(name, "unnamed_file");
+}
+
+/* ──────────────────────────────────────────────────────────────
+ * PUBLISH A VERIFIED DOWNLOAD (client side)
+ * Moves the temp file to OUTPUT_DIR/<name>, or "<stem> (N)<ext>"
+ * (N = 1..100) when that name is taken. Never replaces or follows an
+ * existing entry. `name` is sanitized (no '/', no leading '.').
+ * ────────────────────────────────────────────────────────────── */
+
+static int publish_received_file(const char *tmp, const char *name,
+                                 char *out, size_t outsz)
+{
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name) dot = name + strlen(name);
+    int stem = (int)(dot - name);
+
+    for (int k = 0; k <= 100; k++) {
+        if (k == 0)
+            snprintf(out, outsz, "%s/%s", OUTPUT_DIR, name);
+        else
+            snprintf(out, outsz, "%s/%.*s (%d)%s",
+                     OUTPUT_DIR, stem, name, k, dot);
+        if (renameat2(AT_FDCWD, tmp, AT_FDCWD, out,
+                      RENAME_NOREPLACE) == 0)
+            return 0;
+        if (errno == EEXIST) continue;
+        if (errno != EINVAL && errno != ENOSYS) return -1;
+        /* no RENAME_NOREPLACE on this filesystem: link() also
+           refuses to replace */
+        if (link(tmp, out) == 0) { unlink(tmp); return 0; }
+        if (errno == EEXIST) continue;
+        return -1;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+/* ──────────────────────────────────────────────────────────────
  * BUILD UPLOAD PAYLOAD
  * Called by sender. Encrypts file locally before sending.
  * ────────────────────────────────────────────────────────────── */
@@ -67,6 +186,7 @@ int protocol_build_upload(const char *filepath,
                           int log_target)
 {
     int ret = -1;
+    int bad = 0;   /* any failed buf_add/buf_u32/buf_u64 */
     FILE *fp = NULL;
     unsigned char *cbuf = NULL, *ctbuf = NULL;
 
@@ -144,43 +264,50 @@ int protocol_build_upload(const char *filepath,
     human_size((size_t)fsz, sz, sizeof(sz));
     gui_post_log(log_target, "File: %s (%s)", basename, sz);
 
+    size_t chunk_sz = (size_t)adv_config.chunk_size_kb * 1024;
+    if (chunk_sz == 0) chunk_sz = CHUNK_SIZE;
+
     uint32_t chunk_count = (fsz == 0) ? 1 :
-        (uint32_t)((fsz + CHUNK_SIZE - 1) / CHUNK_SIZE);
+        (uint32_t)((fsz + (long)chunk_sz - 1) / (long)chunk_sz);
 
-    buf_add(payload, PROTO_MAGIC_UPLOAD, 4);
-    buf_u32(payload, PROTO_VERSION);
-    buf_add(payload, pwd_salt, SALT_LEN);
-    buf_add(payload, pwd_verify, HASH_LEN);
+    bad |= buf_add(payload, PROTO_MAGIC_UPLOAD, 4);
+    bad |= buf_u32(payload, PROTO_VERSION);
+    bad |= buf_add(payload, pwd_salt, SALT_LEN);
+    bad |= buf_add(payload, pwd_verify, HASH_LEN);
 
-    buf_u32(payload, (uint32_t)rsa_pub_len);
-    buf_add(payload, rsa_pub, rsa_pub_len);
+    bad |= buf_u32(payload, (uint32_t)rsa_pub_len);
+    bad |= buf_add(payload, rsa_pub, rsa_pub_len);
 
-    buf_add(payload, rsa_priv_iv, AES_IV_LEN);
-    buf_add(payload, rsa_priv_tag, AES_TAG_LEN);
-    buf_u32(payload, (uint32_t)enc_rsa_priv_len);
-    buf_add(payload, enc_rsa_priv, enc_rsa_priv_len);
+    bad |= buf_add(payload, rsa_priv_iv, AES_IV_LEN);
+    bad |= buf_add(payload, rsa_priv_tag, AES_TAG_LEN);
+    bad |= buf_u32(payload, (uint32_t)enc_rsa_priv_len);
+    bad |= buf_add(payload, enc_rsa_priv, enc_rsa_priv_len);
 
-    buf_u32(payload, (uint32_t)enc_master_len);
-    buf_add(payload, enc_master, enc_master_len);
+    bad |= buf_u32(payload, (uint32_t)enc_master_len);
+    bad |= buf_add(payload, enc_master, enc_master_len);
 
     uint32_t fnl = (uint32_t)strlen(basename);
-    buf_u32(payload, fnl);
-    buf_add(payload, basename, fnl);
-    buf_u64(payload, (uint64_t)fsz);
-    buf_u32(payload, chunk_count);
+    bad |= buf_u32(payload, fnl);
+    bad |= buf_add(payload, basename, fnl);
+    bad |= buf_u64(payload, (uint64_t)fsz);
+    bad |= buf_u32(payload, chunk_count);
+    if (bad) {
+        gui_post_log(log_target, "Out of memory building payload");
+        goto cleanup;
+    }
 
     gui_post_log(log_target, "Encrypting %u chunks...",
                  chunk_count);
 
-    cbuf  = malloc(CHUNK_SIZE);
-    ctbuf = malloc(CHUNK_SIZE + 256);
+    cbuf  = malloc(chunk_sz);
+    ctbuf = malloc(chunk_sz + 256);
     if (!cbuf || !ctbuf) goto cleanup;
 
     for (uint32_t i = 0; i < chunk_count; i++) {
-        size_t want = CHUNK_SIZE;
-        if ((long)((size_t)(i + 1) * CHUNK_SIZE) > fsz)
+        size_t want = chunk_sz;
+        if ((long)((size_t)(i + 1) * chunk_sz) > fsz)
             want = (size_t)(fsz -
-                   (long)((size_t)i * CHUNK_SIZE));
+                   (long)((size_t)i * chunk_sz));
         if (fsz == 0) want = 0;
 
         size_t got = (want > 0) ?
@@ -202,11 +329,16 @@ int protocol_build_upload(const char *filepath,
         }
         secure_wipe(ck, AES_KEY_LEN);
 
-        buf_u32(payload, i);
-        buf_u32(payload, (uint32_t)ctlen);
-        buf_add(payload, iv, AES_IV_LEN);
-        buf_add(payload, tag, AES_TAG_LEN);
-        buf_add(payload, ctbuf, ctlen);
+        bad |= buf_u32(payload, i);
+        bad |= buf_u32(payload, (uint32_t)ctlen);
+        bad |= buf_add(payload, iv, AES_IV_LEN);
+        bad |= buf_add(payload, tag, AES_TAG_LEN);
+        bad |= buf_add(payload, ctbuf, ctlen);
+        if (bad) {
+            gui_post_log(log_target,
+                "Out of memory at chunk %u", i);
+            goto cleanup;
+        }
 
         gui_post_progress(log_target,
             (double)(i + 1) / chunk_count * 0.6);
@@ -226,7 +358,7 @@ int protocol_build_upload(const char *filepath,
 
 cleanup:
     if (fp) fclose(fp);
-    if (cbuf)  { secure_wipe(cbuf, CHUNK_SIZE); free(cbuf); }
+    if (cbuf)  { secure_wipe(cbuf, chunk_sz); free(cbuf); }
     if (ctbuf) free(ctbuf);
 
     secure_wipe(master_key, MASTER_KEY_LEN);
@@ -269,92 +401,106 @@ int protocol_parse_upload(const unsigned char *d, size_t len,
     gui_post_log(log_target, "Upload file ID: %.16s...",
                  file_id_out);
 
+    /* Parse into a private heap copy: no slot in app.stored_files is
+       touched (or reserved) until the entry is complete and appended
+       under stored_mutex below. */
+    int exact = 0;
     pthread_mutex_lock(&app.stored_mutex);
-        if (app.stored_file_count >= MAX_STORED_FILES ||
-        ensure_stored_capacity() != 0) {
-        pthread_mutex_unlock(&app.stored_mutex);
+    int table_full = (app.stored_file_count >= MAX_STORED_FILES);
+    int conflict = stored_id_conflict_locked(file_id_out, &exact);
+    pthread_mutex_unlock(&app.stored_mutex);
+    if (conflict >= 0) {   /* before distribution: never touch an
+                              existing entry's chunk directory */
+        gui_post_log(log_target, exact ?
+            "File already exists: %.16s..." :
+            "File ID conflict (prefix in use): %.16s...",
+            file_id_out);
+        return exact ? 0 : PROTO_ERR_CONFLICT;
+    }
+    if (table_full) {   /* early reject; re-checked at append */
         gui_post_log(log_target, "Storage full");
         return -1;
     }
 
-    StoredFileMeta *meta =
-        &app.stored_files[app.stored_file_count];
-    memset(meta, 0, sizeof(*meta));
+    StoredFileMeta *meta = calloc(1, sizeof(*meta));
+    if (!meta) {
+        gui_post_log(log_target, "Memory allocation failed");
+        return -1;
+    }
     strncpy(meta->file_id, file_id_out, FILE_ID_HEX_LEN);
 
-    if (p + SALT_LEN > len) goto fail_unlock;
+    if (p + SALT_LEN > len) goto fail_meta;
     memcpy(meta->password_salt, d + p, SALT_LEN);
     p += SALT_LEN;
 
-    if (p + HASH_LEN > len) goto fail_unlock;
+    if (p + HASH_LEN > len) goto fail_meta;
     memcpy(meta->password_verify, d + p, HASH_LEN);
     p += HASH_LEN;
 
-    if (p + 4 > len) goto fail_unlock;
+    if (p + 4 > len) goto fail_meta;
     uint32_t pub_len = rd32(d + p); p += 4;
     if (pub_len > sizeof(meta->rsa_pub_pem) ||
         p + pub_len > len)
-        goto fail_unlock;
+        goto fail_meta;
     memcpy(meta->rsa_pub_pem, d + p, pub_len);
     meta->rsa_pub_len = pub_len;
     p += pub_len;
 
-    if (p + AES_IV_LEN > len) goto fail_unlock;
+    if (p + AES_IV_LEN > len) goto fail_meta;
     memcpy(meta->rsa_priv_iv, d + p, AES_IV_LEN);
     p += AES_IV_LEN;
 
-    if (p + AES_TAG_LEN > len) goto fail_unlock;
+    if (p + AES_TAG_LEN > len) goto fail_meta;
     memcpy(meta->rsa_priv_tag, d + p, AES_TAG_LEN);
     p += AES_TAG_LEN;
 
-    if (p + 4 > len) goto fail_unlock;
+    if (p + 4 > len) goto fail_meta;
     uint32_t erp_len = rd32(d + p); p += 4;
     if (erp_len > sizeof(meta->enc_rsa_priv) ||
         p + erp_len > len)
-        goto fail_unlock;
+        goto fail_meta;
     memcpy(meta->enc_rsa_priv, d + p, erp_len);
     meta->erp_len = erp_len;
     p += erp_len;
 
-    if (p + 4 > len) goto fail_unlock;
+    if (p + 4 > len) goto fail_meta;
     uint32_t emk_len = rd32(d + p); p += 4;
     if (emk_len > sizeof(meta->enc_master_key) ||
         p + emk_len > len)
-        goto fail_unlock;
+        goto fail_meta;
     memcpy(meta->enc_master_key, d + p, emk_len);
     meta->emk_len = emk_len;
     p += emk_len;
 
-    if (p + 4 > len) goto fail_unlock;
+    if (p + 4 > len) goto fail_meta;
     uint32_t fnl = rd32(d + p); p += 4;
     if (fnl > sizeof(meta->original_name) - 1 ||
         p + fnl > len)
-        goto fail_unlock;
+        goto fail_meta;
     memcpy(meta->original_name, d + p, fnl);
     meta->original_name[fnl] = '\0';
     p += fnl;
 
-    for (char *x = meta->original_name; *x; x++)
-        if (*x == '/' || *x == '\\') *x = '_';
-    if (meta->original_name[0] == '.')
-        meta->original_name[0] = '_';
+    sanitize_filename(meta->original_name);
 
-    if (p + 8 > len) goto fail_unlock;
+    if (p + 8 > len) goto fail_meta;
     meta->original_size = (size_t)rd64(d + p);
     p += 8;
 
-    if (p + 4 > len) goto fail_unlock;
+    if (p + 4 > len) goto fail_meta;
     meta->chunk_count = rd32(d + p);
     p += 4;
 
-    if (meta->chunk_count > MAX_CHUNKS) goto fail_unlock;
+    if (meta->chunk_count > MAX_CHUNKS) goto fail_meta;
+    /* original_size is a wire field: bound it by what the chunks can
+       hold, it later sizes the /download response reservation. */
+    if ((uint64_t)meta->original_size >
+        (uint64_t)meta->chunk_count * MAX_CHUNK_BYTES)
+        goto fail_meta;
 
     meta->upload_time = time(NULL);
 
     uint32_t cc = meta->chunk_count;
-    int stored_idx = app.stored_file_count;
-
-    pthread_mutex_unlock(&app.stored_mutex);
 
     char sz_str[64];
     human_size(meta->original_size, sz_str, sizeof(sz_str));
@@ -369,6 +515,7 @@ int protocol_parse_upload(const unsigned char *d, size_t len,
     if (!chunk_ptrs || !chunk_lens) {
         free(chunk_ptrs);
         free(chunk_lens);
+        free(meta);
         gui_post_log(log_target, "Memory allocation failed");
         return -1;
     }
@@ -381,7 +528,7 @@ int protocol_parse_upload(const unsigned char *d, size_t len,
         if (p + 4 > len) goto fail_chunks;
         uint32_t ctlen = rd32(d + p); p += 4;
 
-        if (ctlen > CHUNK_SIZE + 256) goto fail_chunks;
+        if (ctlen > MAX_CHUNK_BYTES + 256) goto fail_chunks;
 
         size_t chunk_total = AES_IV_LEN + AES_TAG_LEN + ctlen;
         if (p + chunk_total > len) goto fail_chunks;
@@ -404,33 +551,52 @@ int protocol_parse_upload(const unsigned char *d, size_t len,
         chunk_ptrs, chunk_lens,
         locations, log_target);
 
-    pthread_mutex_lock(&app.stored_mutex);
-    if (stored_idx < MAX_STORED_FILES) {
-        StoredFileMeta *final_meta = &app.stored_files[stored_idx];
-        for (uint32_t i = 0; i < cc; i++)
-            final_meta->chunk_locations[i] = locations[i];
-
-        final_meta->distributed = (app.num_sub_servers > 0) ? 1 : 0;
-        app.stored_file_count++;
-        app.upload_count++;
-    }
-
-    StoredFileMeta meta_copy;
-    memcpy(&meta_copy, &app.stored_files[stored_idx], sizeof(meta_copy));
-    pthread_mutex_unlock(&app.stored_mutex);
+    for (uint32_t i = 0; i < cc; i++)
+        meta->chunk_locations[i] = locations[i];
+    meta->distributed = (app.num_sub_servers > 0) ? 1 : 0;
 
     free(chunk_ptrs);
     free(chunk_lens);
     free(locations);
 
-    storage_save_meta(&meta_copy, log_target);
+    if (rc != 0) {
+        /* Some chunk is missing: do not register (or acknowledge) a
+           file that cannot be downloaded. Chunks already written are
+           left in place; an identical retry rewrites them. */
+        free(meta);
+        gui_post_log(log_target,
+            "Upload failed: some chunks could not be stored");
+        return -1;
+    }
 
-    if (rc != 0)
-        gui_post_log(log_target,
-            "Upload partially stored (some chunks failed)");
-    else
-        gui_post_log(log_target,
-            "Upload stored successfully (parallel)");
+    /* Append the completed entry atomically (reserve + fill + count++
+       in one critical section). */
+    pthread_mutex_lock(&app.stored_mutex);
+    if (stored_id_conflict_locked(meta->file_id, &exact) >= 0) {
+        pthread_mutex_unlock(&app.stored_mutex);
+        gui_post_log(log_target, exact ?
+            "File already exists: %.16s..." :
+            "File ID conflict (prefix in use): %.16s...",
+            file_id_out);
+        free(meta);
+        return exact ? 0 : PROTO_ERR_CONFLICT;
+    }
+    if (app.stored_file_count >= MAX_STORED_FILES ||
+        ensure_stored_capacity() != 0) {
+        pthread_mutex_unlock(&app.stored_mutex);
+        free(meta);
+        gui_post_log(log_target, "Storage full");
+        return -1;
+    }
+    app.stored_files[app.stored_file_count++] = *meta;
+    app.upload_count++;
+    pthread_mutex_unlock(&app.stored_mutex);
+
+    storage_save_meta(meta, log_target);
+    free(meta);
+
+    gui_post_log(log_target,
+        "Upload stored successfully (parallel)");
 
     gui_post_log(log_target, "File ID: %s", file_id_out);
     gui_post_progress(log_target, 1.0);
@@ -440,12 +606,13 @@ int protocol_parse_upload(const unsigned char *d, size_t len,
 fail_chunks:
     free(chunk_ptrs);
     free(chunk_lens);
+    free(meta);
     gui_post_log(log_target,
         "Malformed upload payload (chunk parse)");
     return -1;
 
-fail_unlock:
-    pthread_mutex_unlock(&app.stored_mutex);
+fail_meta:
+    free(meta);
     gui_post_log(log_target, "Malformed upload payload");
     return -1;
 }
@@ -482,9 +649,8 @@ int protocol_build_download(const char *file_id,
     pthread_mutex_unlock(&app.stored_mutex);
 
     unsigned char pwd_key[AES_KEY_LEN];
-    if (password_derive_key(password,
-                            mcopy.password_salt, SALT_LEN,
-                            pwd_key, AES_KEY_LEN) != 0) {
+    if (server_derive_key(password,
+                          mcopy.password_salt, pwd_key) != 0) {
         gui_post_log(log_target, "Key derivation failed");
         return -1;
     }
@@ -500,33 +666,42 @@ int protocol_build_download(const char *file_id,
     gui_post_log(log_target,
         "Password verified for %.16s...", file_id);
 
-    /* Pre-allocate response buffer */
+    /* Pre-allocate response buffer. Bounded: original_size comes from
+       the uploader; buf_add grows past the estimate if needed. */
     size_t estimate = 4096 + mcopy.original_size +
-                      mcopy.chunk_count * 64;
+                      (size_t)mcopy.chunk_count * 64;
+    if (estimate > (size_t)64 * 1024 * 1024)
+        estimate = (size_t)64 * 1024 * 1024;
     buf_reserve(response, estimate);
 
-    buf_add(response, PROTO_MAGIC_DOWNLOAD, 4);
-    buf_u32(response, PROTO_VERSION);
-    buf_add(response, mcopy.password_salt, SALT_LEN);
-    buf_add(response, mcopy.password_verify, HASH_LEN);
+    int bad = 0;   /* any failed buf_add/buf_u32/buf_u64 */
+    bad |= buf_add(response, PROTO_MAGIC_DOWNLOAD, 4);
+    bad |= buf_u32(response, PROTO_VERSION);
+    bad |= buf_add(response, mcopy.password_salt, SALT_LEN);
+    bad |= buf_add(response, mcopy.password_verify, HASH_LEN);
 
-    buf_u32(response, (uint32_t)mcopy.rsa_pub_len);
-    buf_add(response, mcopy.rsa_pub_pem, mcopy.rsa_pub_len);
+    bad |= buf_u32(response, (uint32_t)mcopy.rsa_pub_len);
+    bad |= buf_add(response, mcopy.rsa_pub_pem, mcopy.rsa_pub_len);
 
-    buf_add(response, mcopy.rsa_priv_iv, AES_IV_LEN);
-    buf_add(response, mcopy.rsa_priv_tag, AES_TAG_LEN);
-    buf_u32(response, (uint32_t)mcopy.erp_len);
-    buf_add(response, mcopy.enc_rsa_priv, mcopy.erp_len);
+    bad |= buf_add(response, mcopy.rsa_priv_iv, AES_IV_LEN);
+    bad |= buf_add(response, mcopy.rsa_priv_tag, AES_TAG_LEN);
+    bad |= buf_u32(response, (uint32_t)mcopy.erp_len);
+    bad |= buf_add(response, mcopy.enc_rsa_priv, mcopy.erp_len);
 
-    buf_u32(response, (uint32_t)mcopy.emk_len);
-    buf_add(response, mcopy.enc_master_key, mcopy.emk_len);
+    bad |= buf_u32(response, (uint32_t)mcopy.emk_len);
+    bad |= buf_add(response, mcopy.enc_master_key, mcopy.emk_len);
 
     uint32_t fnl = (uint32_t)strlen(mcopy.original_name);
-    buf_u32(response, fnl);
-    buf_add(response, mcopy.original_name, fnl);
+    bad |= buf_u32(response, fnl);
+    bad |= buf_add(response, mcopy.original_name, fnl);
 
-    buf_u64(response, (uint64_t)mcopy.original_size);
-    buf_u32(response, mcopy.chunk_count);
+    bad |= buf_u64(response, (uint64_t)mcopy.original_size);
+    bad |= buf_u32(response, mcopy.chunk_count);
+    if (bad) {
+        gui_post_log(log_target, "Out of memory building response");
+        secure_wipe(pwd_key, AES_KEY_LEN);
+        return -1;
+    }
 
     /* ── Retrieve chunks in parallel batches ───────────────── */
 
@@ -547,6 +722,7 @@ int protocol_build_download(const char *file_id,
             batch_n = (int)(cc - base);
 
         pthread_t thr[DL_RETRIEVE_BATCH];
+        int started[DL_RETRIEVE_BATCH];
         RetrieveJob jobs[DL_RETRIEVE_BATCH];
 
         for (int j = 0; j < batch_n; j++) {
@@ -558,28 +734,41 @@ int protocol_build_download(const char *file_id,
                 .ok             = -1,
                 .log_target     = log_target,
             };
-            pthread_create(&thr[j], NULL,
-                           retrieve_worker, &jobs[j]);
+            started[j] = (pthread_create(&thr[j], NULL,
+                              retrieve_worker, &jobs[j]) == 0);
+            if (!started[j])
+                retrieve_worker(&jobs[j]);   /* run inline */
         }
 
+        /* Join EVERY worker of the batch before touching any result
+           or leaving: workers write into jobs[] (this stack frame). */
+        int failed = 0;
         for (int j = 0; j < batch_n; j++) {
-            pthread_join(thr[j], NULL);
+            if (started[j])
+                pthread_join(thr[j], NULL);
 
             uint32_t ci = base + (uint32_t)j;
 
-            if (jobs[j].ok != 0) {
+            if (!failed && jobs[j].ok != 0) {
                 gui_post_log(log_target,
                     "Failed to retrieve chunk %u", ci);
-                for (int k = j; k < batch_n; k++)
-                    buf_free(&jobs[k].result);
-                secure_wipe(pwd_key, AES_KEY_LEN);
-                return -1;
+                failed = 1;
             }
 
-            buf_add(response,
-                    jobs[j].result.data,
-                    jobs[j].result.len);
+            if (!failed &&
+                buf_add(response,
+                        jobs[j].result.data,
+                        jobs[j].result.len) != 0) {
+                gui_post_log(log_target,
+                    "Out of memory at chunk %u", ci);
+                failed = 1;
+            }
             buf_free(&jobs[j].result);
+        }
+
+        if (failed) {
+            secure_wipe(pwd_key, AES_KEY_LEN);
+            return -1;
         }
 
         uint32_t done = base + (uint32_t)batch_n;
@@ -746,18 +935,7 @@ int protocol_parse_download(const unsigned char *d, size_t len,
     filename[fnl] = '\0';
     p += fnl;
 
-        for (char *x = filename; *x; x++) {
-        if (*x == '/' || *x == '\\' || *x == '\0')
-            *x = '_';
-    }
-
-    if (filename[0] == '.')
-        filename[0] = '_';
-
-    if (fnl == 0) {
-        strcpy(filename, "unnamed_file");
-        fnl = 12;
-    }
+    sanitize_filename(filename);
 
     /* File size */
     if (p + 8 > len) {
@@ -778,6 +956,16 @@ int protocol_parse_download(const unsigned char *d, size_t len,
         secure_wipe(mk_buf, mk_buf_len);
         goto cleanup;
     }
+
+    /* file_size is unauthenticated: it must be consistent with the
+       chunk count (each chunk holds at most MAX_CHUNK_BYTES). */
+    if ((chunk_count == 0 && file_size > 0) ||
+        file_size > (uint64_t)chunk_count * MAX_CHUNK_BYTES) {
+        gui_post_log(log_target,
+            "Invalid file size / chunk count — ABORTING");
+        secure_wipe(mk_buf, mk_buf_len);
+        goto cleanup;
+    }
     char sz[64];
     human_size((size_t)file_size, sz, sizeof(sz));
     gui_post_log(log_target,
@@ -786,14 +974,19 @@ int protocol_parse_download(const unsigned char *d, size_t len,
 
     /* ── Open output file early ────────────────────────────── */
 
+    /* Written to a private temp file (O_EXCL: never truncates or
+       follows an existing entry). It gets its final name only after
+       every chunk verified; all failure paths unlink only the temp. */
     mkdir_p(OUTPUT_DIR, 0700);
     snprintf(outpath, sizeof(outpath),
-             "%s/%s", OUTPUT_DIR, filename);
+             "%s/.partial-XXXXXX", OUTPUT_DIR);
 
-    ofp = fopen(outpath, "wb");
+    int ofd = mkostemp(outpath, O_CLOEXEC);
+    ofp = (ofd >= 0) ? fdopen(ofd, "wb") : NULL;
     if (!ofp) {
+        if (ofd >= 0) { close(ofd); unlink(outpath); }
         gui_post_log(log_target,
-            "Cannot create: %s", outpath);
+            "Cannot create: %s/%s", OUTPUT_DIR, filename);
         secure_wipe(mk_buf, mk_buf_len);
         goto cleanup;
     }
@@ -817,7 +1010,7 @@ int protocol_parse_download(const unsigned char *d, size_t len,
     if (wbuf)
         setvbuf(ofp, wbuf, _IOFBF, 262144);
 
-    pt_buf = malloc(CHUNK_SIZE + 256);
+    pt_buf = malloc(MAX_CHUNK_BYTES + 256);
     if (!pt_buf) {
         fclose(ofp); ofp = NULL;
         unlink(outpath);
@@ -838,11 +1031,18 @@ int protocol_parse_download(const unsigned char *d, size_t len,
             goto fail_file;
         }
         uint32_t gi = rd32(d + p); p += 4;
+        /* Bind the chunk position: key and AAD are derived from gi,
+           so a reordered/duplicated chunk would otherwise verify. */
+        if (gi != i) {
+            gui_post_log(log_target,
+                "Chunk order violation at %u — ABORTING", i);
+            goto fail_file;
+        }
 
         if (p + 4 > len) goto fail_file;
         uint32_t ctlen = rd32(d + p); p += 4;
 
-        if (ctlen > CHUNK_SIZE + 256) goto fail_file;
+        if (ctlen > MAX_CHUNK_BYTES + 256) goto fail_file;
 
         if (p + AES_IV_LEN > len) goto fail_file;
         const unsigned char *iv = d + p;
@@ -913,11 +1113,36 @@ int protocol_parse_download(const unsigned char *d, size_t len,
             (double)(i + 1) / chunk_count);
     }
 
-    /* Flush and close */
-    fflush(ofp);
-    fsync(fileno(ofp));
-    fclose(ofp);
+    /* Every byte announced must have been written (no zero tail). */
+    if ((uint64_t)bytes_written != file_size) {
+        gui_post_log(log_target,
+            "Size mismatch (%zu of %llu bytes) — ABORTING",
+            bytes_written, (unsigned long long)file_size);
+        goto fail_file;
+    }
+
+    /* Flush and close. The file is pre-sized by ftruncate, so a
+       deferred ENOSPC/EIO here would otherwise publish a zero tail. */
+    if (fflush(ofp) != 0 || fsync(fileno(ofp)) != 0) {
+        gui_post_log(log_target,
+            "Disk write error on flush: %s", strerror(errno));
+        goto fail_file;
+    }
+    int close_rc = fclose(ofp);
     ofp = NULL;
+    if (close_rc != 0) {
+        gui_post_log(log_target,
+            "Disk write error on close: %s", strerror(errno));
+        goto fail_file;
+    }
+
+    char finalpath[2048];
+    if (publish_received_file(outpath, filename,
+                              finalpath, sizeof(finalpath)) != 0) {
+        gui_post_log(log_target,
+            "Cannot save %s: %s", filename, strerror(errno));
+        goto fail_file;
+    }
 
     secure_wipe(mk_buf, mk_buf_len);
 
@@ -936,7 +1161,7 @@ int protocol_parse_download(const unsigned char *d, size_t len,
     gui_post_log(log_target,
         "═══════════════════════════════");
     gui_post_log(log_target,
-        "File saved: %s", outpath);
+        "File saved: %s", finalpath);
     gui_post_log(log_target,
         "Decrypt speed: %s/s", sp_final);
     gui_post_log(log_target,
@@ -954,14 +1179,18 @@ fail_file:
     secure_wipe(mk_buf, mk_buf_len);
 
 cleanup:
-    if (ofp) fclose(ofp);
-    if (wbuf) free(wbuf);
+    if (ofp) fclose(ofp);   /* before wbuf: it is ofp's stdio buffer */
+    /* Both buffers held decrypted file contents */
+    if (wbuf) { secure_wipe(wbuf, 262144); free(wbuf); }
     if (have_pwd_key) secure_wipe(pwd_key, AES_KEY_LEN);
     if (rsa_priv) {
         secure_wipe(rsa_priv, rsa_priv_len);
         free(rsa_priv);
     }
-    if (pt_buf) free(pt_buf);
+    if (pt_buf) {
+        secure_wipe(pt_buf, MAX_CHUNK_BYTES + 256);
+        free(pt_buf);
+    }
     return ret;
 }
 
@@ -1037,20 +1266,6 @@ int protocol_parse_upload_metadata(
         return -1;
     }
 
-    /* Check for duplicate file_id */
-    for (int i = 0;
-         i < app.stored_file_count; i++) {
-        if (strcmp(app.stored_files[i].file_id,
-                  file_id_out) == 0) {
-            pthread_mutex_unlock(
-                &app.stored_mutex);
-            gui_post_log(log_target,
-                "File already exists: %.16s...",
-                file_id_out);
-            return 0; /* not an error */
-        }
-    }
-
     StoredFileMeta *meta =
         &app.stored_files[app.stored_file_count];
     memset(meta, 0, sizeof(*meta));
@@ -1109,8 +1324,7 @@ int protocol_parse_upload_metadata(
     meta->original_name[fnl] = '\0';
     p += fnl;
 
-    for (char *x = meta->original_name; *x; x++)
-        if (*x == '/' || *x == '\\') *x = '_';
+    sanitize_filename(meta->original_name);
 
     if (p + 8 > len) goto fail_unlock;
     meta->original_size = (size_t)rd64(data + p);
@@ -1121,9 +1335,34 @@ int protocol_parse_upload_metadata(
     p += 4;
 
     if (meta->chunk_count > MAX_CHUNKS) goto fail_unlock;
+    if ((uint64_t)meta->original_size >
+        (uint64_t)meta->chunk_count * MAX_CHUNK_BYTES)
+        goto fail_unlock;
 
     meta->upload_time = time(NULL);
     meta->distributed = 2;
+
+    /* Duplicate / 16-char prefix collision check (the new entry sits
+       at index stored_file_count, outside the scanned range). Only an
+       identical re-registration (same id, salt and verifier) is
+       accepted as an idempotent retry; anything else is a conflict
+       and leaves the first registrant's metadata untouched. */
+    int exact = 0;
+    int dup = stored_id_conflict_locked(file_id_out, &exact);
+    if (dup >= 0) {
+        const StoredFileMeta *old = &app.stored_files[dup];
+        int same = exact &&
+            memcmp(old->password_salt, meta->password_salt,
+                   SALT_LEN) == 0 &&
+            memcmp(old->password_verify, meta->password_verify,
+                   HASH_LEN) == 0;
+        pthread_mutex_unlock(&app.stored_mutex);
+        gui_post_log(log_target, same ?
+            "File already exists: %.16s..." :
+            "File ID conflict: %.16s...",
+            file_id_out);
+        return same ? 0 : PROTO_ERR_CONFLICT;
+    }
 
     app.stored_file_count++;
     app.upload_count++;
@@ -1182,9 +1421,8 @@ int protocol_build_download_metadata(
     pthread_mutex_unlock(&app.stored_mutex);
 
     unsigned char pwd_key[AES_KEY_LEN];
-    if (password_derive_key(password,
-                            mcopy.password_salt, SALT_LEN,
-                            pwd_key, AES_KEY_LEN) != 0) {
+    if (server_derive_key(password,
+                          mcopy.password_salt, pwd_key) != 0) {
         gui_post_log(log_target, "Key derivation failed");
         return -1;
     }
@@ -1203,28 +1441,33 @@ int protocol_build_download_metadata(
         "Password verified for %.16s... (parallel)",
         file_id);
 
-    buf_add(out, PROTO_MAGIC_DOWNLOAD, 4);
-    buf_u32(out, PROTO_VERSION);
-    buf_add(out, mcopy.password_salt, SALT_LEN);
-    buf_add(out, mcopy.password_verify, HASH_LEN);
+    int bad = 0;   /* any failed buf_add/buf_u32/buf_u64 */
+    bad |= buf_add(out, PROTO_MAGIC_DOWNLOAD, 4);
+    bad |= buf_u32(out, PROTO_VERSION);
+    bad |= buf_add(out, mcopy.password_salt, SALT_LEN);
+    bad |= buf_add(out, mcopy.password_verify, HASH_LEN);
 
-    buf_u32(out, (uint32_t)mcopy.rsa_pub_len);
-    buf_add(out, mcopy.rsa_pub_pem, mcopy.rsa_pub_len);
+    bad |= buf_u32(out, (uint32_t)mcopy.rsa_pub_len);
+    bad |= buf_add(out, mcopy.rsa_pub_pem, mcopy.rsa_pub_len);
 
-    buf_add(out, mcopy.rsa_priv_iv, AES_IV_LEN);
-    buf_add(out, mcopy.rsa_priv_tag, AES_TAG_LEN);
-    buf_u32(out, (uint32_t)mcopy.erp_len);
-    buf_add(out, mcopy.enc_rsa_priv, mcopy.erp_len);
+    bad |= buf_add(out, mcopy.rsa_priv_iv, AES_IV_LEN);
+    bad |= buf_add(out, mcopy.rsa_priv_tag, AES_TAG_LEN);
+    bad |= buf_u32(out, (uint32_t)mcopy.erp_len);
+    bad |= buf_add(out, mcopy.enc_rsa_priv, mcopy.erp_len);
 
-    buf_u32(out, (uint32_t)mcopy.emk_len);
-    buf_add(out, mcopy.enc_master_key, mcopy.emk_len);
+    bad |= buf_u32(out, (uint32_t)mcopy.emk_len);
+    bad |= buf_add(out, mcopy.enc_master_key, mcopy.emk_len);
 
     uint32_t fnl = (uint32_t)strlen(mcopy.original_name);
-    buf_u32(out, fnl);
-    buf_add(out, mcopy.original_name, fnl);
+    bad |= buf_u32(out, fnl);
+    bad |= buf_add(out, mcopy.original_name, fnl);
 
-    buf_u64(out, (uint64_t)mcopy.original_size);
-    buf_u32(out, mcopy.chunk_count);
+    bad |= buf_u64(out, (uint64_t)mcopy.original_size);
+    bad |= buf_u32(out, mcopy.chunk_count);
+    if (bad) {
+        gui_post_log(log_target, "Out of memory building response");
+        return -1;
+    }
 
     char sz[64];
     human_size(out->len, sz, sizeof(sz));

@@ -28,7 +28,8 @@
  * ══════════════════════════════════════════════════════════════ */
 
 typedef struct {
-    int chunks_per_sub;      /* 1–8,   default 1   */
+    int chunks_per_sub;      /* 1–64,  default 1    */
+    int chunk_size_kb;       /* 64–4096, default 512 */
     int retry_timeout_sec;   /* 15–300, default 60  */
     int max_retries;         /* 1–10,  default 4    */
     int download_threads;    /* 0=auto, 1–128       */
