@@ -16,6 +16,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*
+ * Unmaintained, non-buildable documentation snippet.
+ * Not part of Makefile SRCS; kept for reference only.
+ */
+
 #include "tor_pool.h"
 #include "gui_helpers.h"
 #include "util.h"
@@ -46,21 +51,6 @@ static int find_tor_bin(char *out, size_t sz)
             return 0;
         }
     }
-
-    FILE *fp = popen("which tor 2>/dev/null", "r");
-    if (fp) {
-        if (fgets(out, (int)sz, fp)) {
-            size_t len = strlen(out);
-            if (len > 0 && out[len - 1] == '\n')
-                out[len - 1] = '\0';
-            pclose(fp);
-            if (access(out, X_OK) == 0)
-                return 0;
-        } else {
-            pclose(fp);
-        }
-    }
-
     return -1;
 }
 

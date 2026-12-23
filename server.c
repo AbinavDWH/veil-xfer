@@ -559,6 +559,18 @@ static enum MHD_Result main_handler(
 
         buf_free(&response);
 
+        if (rc == PROTO_ERR_BUSY) {
+            const char *err = "{\"error\":\"busy\"}\n";
+            struct MHD_Response *r =
+                MHD_create_response_from_buffer(
+                    strlen(err), (void *)err, MHD_RESPMEM_PERSISTENT);
+            MHD_add_response_header(r, "Content-Type", "application/json");
+            add_security_headers(r);
+            enum MHD_Result rv = MHD_queue_response(conn, 503, r);
+            MHD_destroy_response(r);
+            return rv;
+        }
+
         gui_post_log(LOG_SERVER, "Download DENIED for %.16s...", file_id);
 
         const char *err = "{\"error\":\"access_denied\"}\n";
@@ -849,6 +861,18 @@ static enum MHD_Result main_handler(
         }
 
         buf_free(&response);
+
+        if (rc == PROTO_ERR_BUSY) {
+            const char *err = "{\"error\":\"busy\"}\n";
+            struct MHD_Response *r =
+                MHD_create_response_from_buffer(
+                    strlen(err), (void *)err, MHD_RESPMEM_PERSISTENT);
+            MHD_add_response_header(r, "Content-Type", "application/json");
+            add_security_headers(r);
+            enum MHD_Result rv = MHD_queue_response(conn, 503, r);
+            MHD_destroy_response(r);
+            return rv;
+        }
 
         const char *err = "{\"error\":\"access_denied\"}\n";
 

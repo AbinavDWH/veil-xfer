@@ -112,7 +112,12 @@ static size_t p_write_cb(void *data, size_t size,
 
 static int addr_is_onion(const char *host)
 {
-    return (host && strstr(host, ".onion"));
+    if (!host) return 0;
+    const char *colon = strchr(host, ':');
+    size_t len = colon ? (size_t)(colon - host)
+                       : strlen(host);
+    return (len > 6 &&
+            strncmp(host + len - 6, ".onion", 6) == 0);
 }
 
 /* T-20: fail closed.  A NULL or empty proxy string makes

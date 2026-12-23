@@ -39,6 +39,9 @@ int protocol_build_upload(const char *filepath,
    prefix) is already registered by a different upload. */
 #define PROTO_ERR_CONFLICT   (-2)
 
+/* Server KDF wait queue timed out (busy); retry later. */
+#define PROTO_ERR_BUSY       (-3)
+
 int protocol_parse_upload(const unsigned char *data,
                           size_t len,
                           char *file_id_out,

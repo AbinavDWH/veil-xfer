@@ -25,6 +25,7 @@
 #include "tor_pool.h"
 #include "parallel.h"
 #include "advanced_config.h"
+#include "onion.h"
 
 #include <curl/curl.h>
 #include <openssl/rand.h>
@@ -33,6 +34,7 @@
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <dirent.h>
+#include <strings.h>
 
 /* ══════════════════════════════════════════════════════════════
  * P2P STATE
@@ -986,8 +988,24 @@ static enum MHD_Result p2p_main_handler(
                 MHD_destroy_response(r);
                 return rv;
             }
-            buf_add(&mc->buf, upload_data,
-                    *upload_data_size);
+            if (buf_add(&mc->buf, upload_data,
+                    *upload_data_size) != 0) {
+                buf_free(&mc->buf);
+                free(mc);
+                *con_cls = NULL;
+                const char *e =
+                    "{\"error\":"
+                    "\"out of memory\"}\n";
+                struct MHD_Response *r =
+                    MHD_create_response_from_buffer(
+                        strlen(e), (void *)e,
+                        MHD_RESPMEM_PERSISTENT);
+                enum MHD_Result rv =
+                    MHD_queue_response(conn,
+                        500, r);
+                MHD_destroy_response(r);
+                return rv;
+            }
             *upload_data_size = 0;
             return MHD_YES;
         }
@@ -1132,8 +1150,24 @@ static enum MHD_Result p2p_main_handler(
                 MHD_destroy_response(r);
                 return rv;
             }
-            buf_add(&mc->buf, upload_data,
-                    *upload_data_size);
+            if (buf_add(&mc->buf, upload_data,
+                    *upload_data_size) != 0) {
+                buf_free(&mc->buf);
+                free(mc);
+                *con_cls = NULL;
+                const char *e =
+                    "{\"error\":"
+                    "\"out of memory\"}\n";
+                struct MHD_Response *r =
+                    MHD_create_response_from_buffer(
+                        strlen(e), (void *)e,
+                        MHD_RESPMEM_PERSISTENT);
+                enum MHD_Result rv =
+                    MHD_queue_response(conn,
+                        500, r);
+                MHD_destroy_response(r);
+                return rv;
+            }
             *upload_data_size = 0;
             return MHD_YES;
         }
@@ -2756,7 +2790,13 @@ typedef struct {
 
 static int is_onion(const char *addr)
 {
-    return (addr && strstr(addr, ".onion"));
+    if (!addr)
+        return 0;
+    const char *colon = strchr(addr, ':');
+    size_t len = colon ?
+        (size_t)(colon - addr) : strlen(addr);
+    return len > 6 &&
+        strncmp(addr + len - 6, ".onion", 6) == 0;
 }
 
 static int p2p_find_socks_port(
@@ -3134,6 +3174,23 @@ static void *p2p_recv_thread(void *arg)
                 char *line = strtok_r(
                     copy, "\n", &saveptr);
 
+                char main_host[512] = {0};
+                if (!onion) {
+                    size_t alen = strlen(addr);
+                    const char *ac = strrchr(addr, ':');
+                    if (ac && ac != addr) {
+                        char *pend = NULL;
+                        strtol(ac + 1, &pend, 10);
+                        if (pend != ac + 1 &&
+                            pend && *pend == '\0')
+                            alen = (size_t)(ac - addr);
+                    }
+                    if (alen < sizeof(main_host)) {
+                        memcpy(main_host, addr, alen);
+                        main_host[alen] = '\0';
+                    }
+                }
+
                 while (line &&
                     servers.count <
                         PARALLEL_MAX_SERVERS) {
@@ -3151,27 +3208,51 @@ static void *p2p_recv_thread(void *arg)
                         strrchr(line, ':');
                     if (colon &&
                         colon != line) {
-                        SubServerEntry *e =
-                            &servers.entries[
-                                servers.count
-                            ];
                         size_t hlen =
                             (size_t)(colon -
                                      line);
-                        if (hlen >=
-                            sizeof(e->host))
-                            hlen =
-                                sizeof(
-                                    e->host)
-                                - 1;
-                        memcpy(e->host,
-                               line, hlen);
-                        e->host[hlen] = '\0';
-                        e->port =
-                            atoi(colon + 1);
-                        e->active = 1;
-                        if (e->port > 0)
-                            servers.count++;
+                        char *pend = NULL;
+                        long pv = strtol(
+                            colon + 1,
+                            &pend, 10);
+                        while (pend &&
+                            (*pend == ' ' ||
+                             *pend == '\t' ||
+                             *pend == '\r'))
+                            pend++;
+                        if (pend != colon + 1 &&
+                            pend && *pend == '\0' &&
+                            pv >= 1 && pv <= 65535 &&
+                            hlen > 0 &&
+                            hlen < sizeof(
+                                servers.entries[0]
+                                    .host)) {
+                            char host[512];
+                            memcpy(host, line,
+                                   hlen);
+                            host[hlen] = '\0';
+                            int ok = 0;
+                            if (onion)
+                                ok = onion_is_valid_v3(
+                                    host);
+                            else if (main_host[0])
+                                ok = strcasecmp(
+                                    host,
+                                    main_host) == 0;
+                            if (ok) {
+                                SubServerEntry *e =
+                                    &servers.entries[
+                                        servers.count
+                                    ];
+                                memcpy(e->host,
+                                       host, hlen);
+                                e->host[hlen] =
+                                    '\0';
+                                e->port = (int)pv;
+                                e->active = 1;
+                                servers.count++;
+                            }
+                        }
                     }
 
                     line = strtok_r(

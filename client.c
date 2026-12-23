@@ -64,7 +64,11 @@ typedef struct {
 static int is_onion_address(const char *addr)
 {
     if (!addr) return 0;
-    return (strstr(addr, ".onion") != NULL);
+    const char *colon = strchr(addr, ':');
+    size_t len = colon ? (size_t)(colon - addr)
+                       : strlen(addr);
+    return (len > 6 &&
+            strncmp(addr + len - 6, ".onion", 6) == 0);
 }
 
 /* ────────────────────────────────────────────────────────────

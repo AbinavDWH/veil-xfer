@@ -22,6 +22,9 @@
 
 #include <signal.h>
 #include <sys/wait.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static TorPool pool = {0};
 
@@ -248,7 +251,15 @@ static int tor_pool_start_locked(int count, int log_target)
         snprintf(torrc_path, sizeof(torrc_path),
                  "%s/torrc", ddir);
 
-        FILE *fp = fopen(torrc_path, "w");
+        FILE *fp = NULL;
+        int tfd = open(torrc_path,
+                       O_WRONLY | O_CREAT | O_TRUNC |
+                       O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (tfd >= 0) {
+            if (fchmod(tfd, 0600) != 0 ||
+                !(fp = fdopen(tfd, "w")))
+                close(tfd);
+        }
         if (!fp) {
             gui_post_log(log_target,
                 "  Pool[%d] cannot create torrc",
@@ -299,9 +310,11 @@ static int tor_pool_start_locked(int count, int log_target)
 
             /* Redirect stdout/stderr */
             int fd = open(logpath,
-                O_WRONLY | O_CREAT | O_TRUNC,
+                O_WRONLY | O_CREAT | O_TRUNC |
+                O_NOFOLLOW | O_CLOEXEC,
                 0600);
             if (fd >= 0) {
+                (void)fchmod(fd, 0600);
                 dup2(fd, STDOUT_FILENO);
                 dup2(fd, STDERR_FILENO);
                 if (fd > STDERR_FILENO)

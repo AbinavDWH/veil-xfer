@@ -25,6 +25,8 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <sys/time.h>
+#include <errno.h>
+#include <time.h>
 
 /* ──────────────────────────────────────────────────────────────
  * SERVER-SIDE PARALLEL RETRIEVE HELPER
@@ -62,7 +64,8 @@ static void *retrieve_worker(void *arg)
  * client; cap how many run at once so guesses cannot saturate CPU.
  * ────────────────────────────────────────────────────────────── */
 
-#define SERVER_KDF_MAX  3
+#define SERVER_KDF_MAX      3
+#define SERVER_KDF_WAIT_SEC 30
 
 static pthread_mutex_t kdf_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  kdf_cv = PTHREAD_COND_INITIALIZER;
@@ -72,9 +75,30 @@ static int server_derive_key(const char *password,
                              const unsigned char *salt,
                              unsigned char *key)
 {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += SERVER_KDF_WAIT_SEC;
+
     pthread_mutex_lock(&kdf_mu);
-    while (kdf_inflight >= SERVER_KDF_MAX)
-        pthread_cond_wait(&kdf_cv, &kdf_mu);
+    while (kdf_inflight >= SERVER_KDF_MAX) {
+        int wrc = pthread_cond_timedwait(&kdf_cv, &kdf_mu, &deadline);
+        if (wrc == ETIMEDOUT) {
+            pthread_mutex_unlock(&kdf_mu);
+            return PROTO_ERR_BUSY;
+        }
+        if (wrc != 0 && wrc != EINTR) {
+            pthread_mutex_unlock(&kdf_mu);
+            return PROTO_ERR_BUSY;
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec &&
+             now.tv_nsec >= deadline.tv_nsec)) {
+            pthread_mutex_unlock(&kdf_mu);
+            return PROTO_ERR_BUSY;
+        }
+    }
     kdf_inflight++;
     pthread_mutex_unlock(&kdf_mu);
 
@@ -649,8 +673,13 @@ int protocol_build_download(const char *file_id,
     pthread_mutex_unlock(&app.stored_mutex);
 
     unsigned char pwd_key[AES_KEY_LEN];
-    if (server_derive_key(password,
-                          mcopy.password_salt, pwd_key) != 0) {
+    int krc = server_derive_key(password,
+                                mcopy.password_salt, pwd_key);
+    if (krc != 0) {
+        if (krc == PROTO_ERR_BUSY) {
+            gui_post_log(log_target, "Key derivation skipped: server busy");
+            return PROTO_ERR_BUSY;
+        }
         gui_post_log(log_target, "Key derivation failed");
         return -1;
     }
@@ -1421,8 +1450,13 @@ int protocol_build_download_metadata(
     pthread_mutex_unlock(&app.stored_mutex);
 
     unsigned char pwd_key[AES_KEY_LEN];
-    if (server_derive_key(password,
-                          mcopy.password_salt, pwd_key) != 0) {
+    int krc = server_derive_key(password,
+                                mcopy.password_salt, pwd_key);
+    if (krc != 0) {
+        if (krc == PROTO_ERR_BUSY) {
+            gui_post_log(log_target, "Key derivation skipped: server busy");
+            return PROTO_ERR_BUSY;
+        }
         gui_post_log(log_target, "Key derivation failed");
         return -1;
     }
