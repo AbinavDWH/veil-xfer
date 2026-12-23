@@ -18,18 +18,11 @@
 
 #include "gui_page_vault.h"
 #include "gui_helpers.h"
+#include "gui_primitives.h"
 #include "crypto.h"
 #include "util.h"
 
 #include <dirent.h>
-
-static GtkWidget *mkbtn(const char *label, const char *cls)
-{
-    GtkWidget *b = gtk_button_new_with_label(label);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(b), cls);
-    return b;
-}
 
 /* ── Refresh vault file list ───────────────────────────────── */
 
@@ -224,33 +217,32 @@ static void on_delete(GtkButton *b, gpointer u)
 
 GtkWidget *gui_build_vault_page(void)
 {
-    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_container_set_border_width(GTK_CONTAINER(page), 20);
 
-    /* Header */
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title),
-                         "<b>Secure Vault</b>");
+    gtk_box_pack_start(GTK_BOX(page),
+        vx_page_header_new(
+            "Secure Vault",
+            "AES-256-GCM encrypted local storage with RSA-4096 wrapped keys",
+            vx_crypto_badge_new("RSA-4096", VX_BADGE_AMBER)),
+        FALSE, FALSE, 0);
+
+    /* Action Toolbar with Recessed Stone Bezels */
+    GtkWidget *btn_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *vault_bezel = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(title), "sec-title");
-    gtk_widget_set_halign(title, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(page), title, FALSE, FALSE, 0);
+        gtk_widget_get_style_context(vault_bezel), "vx-bezel-group");
 
-    GtkWidget *sub = gtk_label_new(
-        "AES-256-GCM encrypted local storage with "
-        "RSA-wrapped keys");
+    app.vault_add_btn = vx_icon_btn_new(
+        "channel-secure-symbolic", "Encrypt File", "vx-cap-green");
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(sub), "page-subtitle");
-    gtk_widget_set_halign(sub, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(page), sub, FALSE, FALSE, 0);
-
-    /* Buttons */
-    GtkWidget *btn_bar = gtk_box_new(
-        GTK_ORIENTATION_HORIZONTAL, 4);
-
-    app.vault_add_btn = mkbtn("Encrypt File", "act-btn");
-    app.vault_export_btn = mkbtn("Decrypt Export", "sec-btn");
-    app.vault_delete_btn = mkbtn("Delete", "stop-btn");
+        gtk_widget_get_style_context(app.vault_add_btn), "vx-pill-inner-cap");
+    app.vault_export_btn = vx_icon_btn_new(
+        "document-save-symbolic", "Decrypt Export", "vx-cap-white");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.vault_export_btn), "vx-pill-inner-cap");
+    app.vault_delete_btn = vx_icon_btn_new(
+        "user-trash-symbolic", "Delete", "vx-cap-crimson");
 
     g_signal_connect(app.vault_add_btn, "clicked",
                      G_CALLBACK(on_add), NULL);
@@ -259,14 +251,11 @@ GtkWidget *gui_build_vault_page(void)
     g_signal_connect(app.vault_delete_btn, "clicked",
                      G_CALLBACK(on_delete), NULL);
 
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.vault_add_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.vault_export_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.vault_delete_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page),
-                       btn_bar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vault_bezel), app.vault_add_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vault_bezel), app.vault_export_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btn_bar), vault_bezel, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(btn_bar), app.vault_delete_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), btn_bar, FALSE, FALSE, 0);
 
     /* File list */
     app.vault_store = gtk_list_store_new(
@@ -288,19 +277,16 @@ GtkWidget *gui_build_vault_page(void)
         gtk_tree_view_column_new_with_attributes(
             "Name", txt, "text", COL_NAME, NULL);
     gtk_tree_view_column_set_expand(nc, TRUE);
-    gtk_tree_view_append_column(
-        GTK_TREE_VIEW(app.vault_list), nc);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(app.vault_list), nc);
 
     gtk_tree_view_append_column(
         GTK_TREE_VIEW(app.vault_list),
         gtk_tree_view_column_new_with_attributes(
-            "Size", gtk_cell_renderer_text_new(),
-            "text", COL_SIZE, NULL));
+            "Size", gtk_cell_renderer_text_new(), "text", COL_SIZE, NULL));
     gtk_tree_view_append_column(
         GTK_TREE_VIEW(app.vault_list),
         gtk_tree_view_column_new_with_attributes(
-            "Status", gtk_cell_renderer_text_new(),
-            "text", COL_STATUS, NULL));
+            "Status", gtk_cell_renderer_text_new(), "text", COL_STATUS, NULL));
 
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(
@@ -309,34 +295,6 @@ GtkWidget *gui_build_vault_page(void)
     gtk_container_add(GTK_CONTAINER(scroll), app.vault_list);
     gtk_widget_set_vexpand(scroll, TRUE);
     gtk_box_pack_start(GTK_BOX(page), scroll, TRUE, TRUE, 0);
-
-    /* Log */
-    GtkWidget *log_scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(
-        GTK_SCROLLED_WINDOW(log_scroll),
-        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_min_content_height(
-        GTK_SCROLLED_WINDOW(log_scroll), 80);
-
-    app.vault_log_view = gtk_text_view_new();
-    gtk_text_view_set_editable(
-        GTK_TEXT_VIEW(app.vault_log_view), FALSE);
-    gtk_text_view_set_cursor_visible(
-        GTK_TEXT_VIEW(app.vault_log_view), FALSE);
-    gtk_text_view_set_wrap_mode(
-        GTK_TEXT_VIEW(app.vault_log_view), GTK_WRAP_WORD_CHAR);
-    gtk_text_view_set_left_margin(
-        GTK_TEXT_VIEW(app.vault_log_view), 6);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(app.vault_log_view),
-        "log-area");
-
-    app.vault_log_buf = gtk_text_view_get_buffer(
-        GTK_TEXT_VIEW(app.vault_log_view));
-    gtk_container_add(GTK_CONTAINER(log_scroll),
-                      app.vault_log_view);
-    gtk_box_pack_start(GTK_BOX(page),
-                       log_scroll, FALSE, FALSE, 0);
 
     refresh_vault();
     return page;

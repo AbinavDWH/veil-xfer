@@ -20,8 +20,13 @@
 
 CC       = gcc
 
+HAS_QRENCODE := $(shell pkg-config --exists libqrencode && echo 1 || echo 0)
+QR_CFLAGS    := $(if $(filter 1,$(HAS_QRENCODE)),-DHAVE_QRENCODE $(shell pkg-config --cflags libqrencode),)
+QR_LDFLAGS   := $(if $(filter 1,$(HAS_QRENCODE)),$(shell pkg-config --libs libqrencode),)
+
 CFLAGS   = -Wall -Wextra -Wno-unused-parameter -O2 -g \
            $(shell pkg-config --cflags gtk+-3.0) \
+           $(QR_CFLAGS) \
            -fstack-protector-strong \
            -fPIE \
            -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 \
@@ -37,6 +42,7 @@ CFLAGS   = -Wall -Wextra -Wno-unused-parameter -O2 -g \
 
 LDFLAGS  = -Wl,--as-needed \
            $(shell pkg-config --libs gtk+-3.0) \
+           $(QR_LDFLAGS) \
            -lmicrohttpd \
            -lcurl \
            -lssl \
@@ -57,6 +63,9 @@ SRCS = main.c \
        filelist.c \
        gui_helpers.c \
        gui_css.c \
+       gui_primitives.c \
+       gui_widgets.c \
+       gui_drawer.c \
        gui_page_share.c \
        gui_page_recv.c \
        gui_page_send.c \
@@ -232,15 +241,21 @@ gui_helpers.o:     gui_helpers.c gui_helpers.h util.h app.h
 
 gui_css.o:         gui_css.c gui_css.h
 
-gui_page_share.o:  gui_page_share.c gui_page_share.h gui_helpers.h server.h filelist.h util.h app.h
+gui_primitives.o:  gui_primitives.c gui_primitives.h app.h
 
-gui_page_recv.o:   gui_page_recv.c gui_page_recv.h gui_helpers.h client.h tor.h util.h app.h
+gui_widgets.o:     gui_widgets.c gui_widgets.h gui_primitives.h app.h
 
-gui_page_send.o:   gui_page_send.c gui_page_send.h gui_helpers.h client.h tor.h crypto.h util.h app.h
+gui_drawer.o:      gui_drawer.c gui_drawer.h gui_primitives.h gui_widgets.h gui_helpers.h tor.h storage.h app.h
 
-gui_page_vault.o:  gui_page_vault.c gui_page_vault.h gui_helpers.h crypto.h util.h app.h
+gui_page_share.o:  gui_page_share.c gui_page_share.h gui_helpers.h gui_primitives.h gui_widgets.h gui_drawer.h server.h filelist.h util.h app.h
 
-gui_page_server.o: gui_page_server.c gui_page_server.h gui_helpers.h server.h storage.h onion.h util.h app.h sub_tor.h
+gui_page_recv.o:   gui_page_recv.c gui_page_recv.h gui_helpers.h gui_primitives.h client.h tor.h util.h app.h
+
+gui_page_send.o:   gui_page_send.c gui_page_send.h gui_helpers.h gui_primitives.h client.h tor.h crypto.h util.h app.h
+
+gui_page_vault.o:  gui_page_vault.c gui_page_vault.h gui_helpers.h gui_primitives.h crypto.h util.h app.h
+
+gui_page_server.o: gui_page_server.c gui_page_server.h gui_helpers.h gui_primitives.h gui_widgets.h gui_page_share.h server.h storage.h onion.h util.h app.h sub_tor.h
 
 
 protocol.o:        protocol.c protocol.h storage.h crypto.h util.h gui_helpers.h app.h advanced_config.h
@@ -261,10 +276,10 @@ sub_tor.o:  sub_tor.c sub_tor.h onion.h gui_helpers.h util.h app.h
 
 p2p.o:             p2p.c p2p.h crypto.h gui_helpers.h util.h network.h app.h advanced_config.h parallel.h protocol.h tor_pool.h
 
-gui_page_p2p.o:    gui_page_p2p.c gui_page_p2p.h gui_helpers.h p2p.h util.h app.h
+gui_page_p2p.o:    gui_page_p2p.c gui_page_p2p.h gui_helpers.h gui_primitives.h p2p.h util.h app.h
 
 advanced_config.o: advanced_config.c advanced_config.h
 
 gui_page_advanced.o: gui_page_advanced.c gui_page_advanced.h gui_helpers.h advanced_config.h util.h app.h
 
-gui.o:             gui.c gui.h gui_css.h gui_page_share.h gui_page_recv.h gui_page_send.h gui_page_vault.h gui_page_server.h gui_page_p2p.h gui_page_advanced.h server.h p2p.h app.h
+gui.o:             gui.c gui.h gui_css.h gui_primitives.h gui_widgets.h gui_drawer.h gui_helpers.h gui_page_share.h gui_page_recv.h gui_page_send.h gui_page_vault.h gui_page_server.h gui_page_p2p.h gui_page_advanced.h server.h p2p.h tor.h app.h

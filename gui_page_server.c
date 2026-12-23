@@ -18,6 +18,9 @@
 
 #include "gui_page_server.h"
 #include "gui_helpers.h"
+#include "gui_primitives.h"
+#include "gui_widgets.h"
+#include "gui_page_share.h"
 #include "server.h"
 #include "storage.h"
 #include "util.h"
@@ -193,6 +196,7 @@ static void on_copy_onion(GtkButton *b, gpointer u)
         gtk_clipboard_set_text(
             gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
             addr, -1);
+        vx_copy_cap_flash(app.server_onion_copy_btn);
         gui_post_log(LOG_SERVER, "Onion address copied");
     } else {
         gui_post_log(LOG_SERVER, "No onion address yet");
@@ -322,6 +326,7 @@ static void on_start(GtkButton *b, gpointer u)
     refresh_stored_files();
     refresh_sub_list();
     update_stats();
+    gui_share_sync_server_state(1);
 }
 static void on_stop(GtkButton *b, gpointer u)
 {
@@ -332,13 +337,14 @@ static void on_stop(GtkButton *b, gpointer u)
 
     if (app.server_onion_status)
         gtk_label_set_markup(GTK_LABEL(app.server_onion_status),
-            "<span color='#707090'>Offline</span>");
+            "<span color='#6B7280'>Offline</span>");
     if (app.server_onion_label)
         gtk_label_set_text(GTK_LABEL(app.server_onion_label),
             "Not running");
 
     refresh_sub_list();
     update_stats();
+    gui_share_sync_server_state(0);
 }
 
 static void on_refresh(GtkButton *b, gpointer u)
@@ -426,39 +432,47 @@ static void on_batch_add(GtkButton *b, gpointer u)
 
 GtkWidget *gui_build_server_page(void)
 {
-    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_container_set_border_width(GTK_CONTAINER(page), 20);
-
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title),
-        "<b>Distributed Storage Server</b>");
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(title), "sec-title");
-    gtk_widget_set_halign(title, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(page), title, FALSE, FALSE, 0);
 
     char desc_text[256];
     snprintf(desc_text, sizeof(desc_text),
         "Main server (port %d) with up to %d sub-servers (ports %d\xe2\x80\x93%d)",
         SERVER_PORT, MAX_SUB_SERVERS, SUB_PORT_BASE, SUB_PORT_MAX);
-    GtkWidget *desc = gtk_label_new(desc_text);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(desc), "page-subtitle");
-    gtk_widget_set_halign(desc, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(page), desc, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page),
+        vx_page_header_new(
+            "Distributed Storage Server",
+            desc_text,
+            vx_crypto_badge_new("Multi-Tor", VX_BADGE_GREEN)),
+        FALSE, FALSE, 0);
 
-    GtkWidget *btn_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    app.server_start_btn = mkbtn("Start Server", "act-btn");
-    app.server_stop_btn = mkbtn("Stop", "stop-btn");
-    GtkWidget *ref_btn = mkbtn("Refresh", "sec-btn");
+    /* Frosted Floating Dock (18px outer, 5px pad, 4px gap -> 13px inner caps) */
+    GtkWidget *btn_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *srv_dock = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(srv_dock), "vx-floating-dock");
+
+    app.server_start_btn = vx_icon_btn_new(
+        "media-playback-start-symbolic", "Start Server", "vx-cap-green");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.server_start_btn), "vx-pill-inner-cap");
+    app.server_stop_btn = vx_icon_btn_new(
+        "media-playback-stop-symbolic", "Stop", "vx-cap-crimson");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.server_stop_btn), "vx-pill-inner-cap");
+    GtkWidget *ref_btn = vx_icon_btn_new(
+        "view-refresh-symbolic", "Refresh", "vx-cap-white");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(ref_btn), "vx-pill-inner-cap");
     gtk_widget_set_sensitive(app.server_stop_btn, FALSE);
 
     g_signal_connect(app.server_start_btn, "clicked", G_CALLBACK(on_start), NULL);
     g_signal_connect(app.server_stop_btn, "clicked", G_CALLBACK(on_stop), NULL);
     g_signal_connect(ref_btn, "clicked", G_CALLBACK(on_refresh), NULL);
 
-    gtk_box_pack_start(GTK_BOX(btn_bar), app.server_start_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btn_bar), app.server_stop_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(srv_dock), app.server_start_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(srv_dock), app.server_stop_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btn_bar), srv_dock, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(btn_bar), ref_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(page), btn_bar, FALSE, FALSE, 0);
 
@@ -520,7 +534,8 @@ GtkWidget *gui_build_server_page(void)
     gtk_box_pack_start(GTK_BOX(single_row),
         app.server_batch_entry, FALSE, FALSE, 0);
 
-    app.server_batch_btn = mkbtn("Add Multiple", "warn-btn");
+    app.server_batch_btn = vx_icon_btn_new(
+        "list-add-symbolic", "Add Multiple", "vx-cap-white");
     g_signal_connect(app.server_batch_btn, "clicked",
         G_CALLBACK(on_batch_add), NULL);
     gtk_box_pack_start(GTK_BOX(single_row),
@@ -563,17 +578,24 @@ GtkWidget *gui_build_server_page(void)
     gtk_box_pack_start(GTK_BOX(tor_row),
         app.server_tor_count_entry, FALSE, FALSE, 0);
 
-    app.server_tor_start_btn = mkbtn("Start Tor Services", "act-btn");
+    /* Recessed stone bezel: Deep Ink Start Tor + Crimson Stop All Tor (keeps 1 green CTA on page) */
+    GtkWidget *tor_bezel = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(tor_bezel), "vx-bezel-group");
+
+    app.server_tor_start_btn = vx_icon_btn_new(
+        "media-playback-start-symbolic", "Start Tor Services", "vx-cap-ink");
     g_signal_connect(app.server_tor_start_btn, "clicked",
         G_CALLBACK(on_start_tor_subs), NULL);
-    gtk_box_pack_start(GTK_BOX(tor_row),
-        app.server_tor_start_btn, FALSE, FALSE, 0);
 
-    app.server_tor_stop_btn = mkbtn("Stop All Tor", "stop-btn");
+    app.server_tor_stop_btn = vx_icon_btn_new(
+        "media-playback-stop-symbolic", "Stop All Tor", "vx-cap-crimson");
     g_signal_connect(app.server_tor_stop_btn, "clicked",
         G_CALLBACK(on_stop_tor_subs), NULL);
-    gtk_box_pack_start(GTK_BOX(tor_row),
-        app.server_tor_stop_btn, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(tor_bezel), app.server_tor_start_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tor_bezel), app.server_tor_stop_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tor_row), tor_bezel, FALSE, FALSE, 0);
 
     gtk_box_pack_start(GTK_BOX(sub_frame), tor_row, FALSE, FALSE, 0);
 
@@ -666,9 +688,8 @@ GtkWidget *gui_build_server_page(void)
     gtk_label_set_selectable(GTK_LABEL(app.server_onion_label), TRUE);
     gtk_widget_set_hexpand(app.server_onion_label, TRUE);
 
-    app.server_onion_copy_btn = mkbtn("Copy .onion", "cp-btn");
-    g_signal_connect(app.server_onion_copy_btn, "clicked",
-        G_CALLBACK(on_copy_onion), NULL);
+    app.server_onion_copy_btn = vx_copy_cap_new(
+        "Copy .onion", FALSE, G_CALLBACK(on_copy_onion), NULL);
 
     gtk_box_pack_start(GTK_BOX(onion_addr_row),
         app.server_onion_label, TRUE, TRUE, 0);
@@ -718,26 +739,12 @@ GtkWidget *gui_build_server_page(void)
     gtk_widget_set_vexpand(fscroll, TRUE);
     gtk_box_pack_start(GTK_BOX(page), fscroll, TRUE, TRUE, 0);
 
-    GtkWidget *lscroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(lscroll),
-        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_min_content_height(
-        GTK_SCROLLED_WINDOW(lscroll), 100);
-
-    app.server_log_view = gtk_text_view_new();
-    gtk_text_view_set_editable(GTK_TEXT_VIEW(app.server_log_view), FALSE);
-    gtk_text_view_set_cursor_visible(
-        GTK_TEXT_VIEW(app.server_log_view), FALSE);
-    gtk_text_view_set_wrap_mode(
-        GTK_TEXT_VIEW(app.server_log_view), GTK_WRAP_WORD_CHAR);
-    gtk_text_view_set_left_margin(
-        GTK_TEXT_VIEW(app.server_log_view), 6);
+    GtkWidget *outer = gtk_scrolled_window_new(NULL, NULL);
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(app.server_log_view), "log-area");
-    app.server_log_buf = gtk_text_view_get_buffer(
-        GTK_TEXT_VIEW(app.server_log_view));
-    gtk_container_add(GTK_CONTAINER(lscroll), app.server_log_view);
-    gtk_box_pack_start(GTK_BOX(page), lscroll, FALSE, FALSE, 0);
-
-    return page;
+        gtk_widget_get_style_context(outer), "vx-plain-scroll");
+    gtk_scrolled_window_set_policy(
+        GTK_SCROLLED_WINDOW(outer),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(outer), page);
+    return outer;
 }

@@ -17,6 +17,7 @@
  */
 
 #include "filelist.h"
+#include "gui_page_share.h"
 #include "util.h"
 #include <dirent.h>
 
@@ -132,11 +133,6 @@ void filelist_refresh_view(void)
     int n = app.file_count;
     pthread_mutex_unlock(&app.file_mutex);
 
-    if (n == 0) {
-        gtk_widget_show(app.share_drag_area);
-        gtk_widget_hide(app.share_file_scroll);
-    } else {
-        gtk_widget_hide(app.share_drag_area);
-        gtk_widget_show(app.share_file_scroll);
-    }
+    (void)n;
+    gui_share_refresh_queue();
 }

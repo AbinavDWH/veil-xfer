@@ -210,12 +210,55 @@ typedef struct {
 
 /* ── Main application state ────────────────────────────────── */
 typedef struct {
+    /* Main window & 3-zone shell */
     GtkWidget *window, *header_bar, *main_stack;
     GtkWidget *sidebar;
     GtkWidget *mode_btns[7];
+    GtkWidget *sidebar_nav_pills[7];
+    GtkWidget *sidebar_nav_labels[7];
+    GtkWidget *sidebar_section_labels[3];
+    GtkWidget *sidebar_group_seps[2];
+    GtkWidget *sidebar_brand_box;
+    GtkWidget *sidebar_brand_text_box;
+    GtkWidget *sidebar_cipher_btn;
+    GtkWidget *sidebar_toggle_btn;
+    GtkWidget *sidebar_seam_wrap;
+    GtkWidget *sidebar_resize_wrap;
+    GtkWidget *sidebar_chevron_da;
+    GtkWidget *sidebar_status_btn;
+    GtkWidget *sidebar_status_pulse;
+    GtkWidget *sidebar_status_lbl;
+    GtkWidget *sidebar_logs_btn;
+    GtkWidget *sidebar_logs_icon;
+    GtkWidget *sidebar_logs_lbl;
+    GtkWidget *sidebar_logs_metric;
+    int        sidebar_expanded;
+    int        sidebar_width;
+    int        sidebar_last_expanded_width;
     int        current_mode;
     guint      server_anim_timer;
     int        server_anim_phase;
+
+    /* Collapsible Telemetry Drawer (Zone 3) */
+    GtkWidget *drawer;
+    GtkWidget *drawer_bar;
+    GtkWidget *drawer_revealer;
+    GtkWidget *drawer_stack;
+    GtkWidget *drawer_tab_btns[3];
+    GtkWidget *drawer_toggle_btn;
+    GtkWidget *drawer_summary_lbl;
+    GtkWidget *drawer_summary_pulse;
+    GtkWidget *drawer_transfer_bar;
+    GtkWidget *drawer_stat_mode;
+    GtkWidget *drawer_stat_dl;
+    GtkWidget *drawer_stat_up;
+    GtkWidget *drawer_stat_peers;
+    GtkWidget *drawer_qr_widget;
+    GtkWidget *drawer_share_addr_lbl;
+    GtkWidget *drawer_share_fileid_lbl;
+    GtkWidget *drawer_log_stack;
+    int        drawer_expanded;
+    int        drawer_active_tab;
 
     /* Share page */
     GtkWidget     *share_page, *share_file_list;
@@ -230,6 +273,19 @@ typedef struct {
     GtkWidget     *share_progress, *share_log_view;
     GtkWidget     *share_password_entry;
     GtkTextBuffer *share_log_buf;
+    /* Adaptive Share stage (Track C/D) */
+    GtkWidget     *share_stage_stack;
+    GtkWidget     *share_compact_drop_rev;
+    GtkWidget     *share_queue_mode_stack;
+    GtkWidget     *share_queue_list;
+    GtkWidget     *share_grid_flow;
+    GtkWidget     *share_list_toggle_btn;
+    GtkWidget     *share_grid_toggle_btn;
+    GtkWidget     *share_selection_dock;
+    GtkWidget     *share_server_pill;
+    GtkWidget     *share_transfer_bar;
+    GtkWidget     *share_queue_summary_lbl;
+    int            share_view_mode; /* 0 = list, 1 = grid */
 
     /* Receive page */
     GtkWidget     *recv_page;
@@ -238,6 +294,8 @@ typedef struct {
     GtkWidget     *recv_password_entry;
     GtkWidget     *recv_fetch_btn;
     GtkWidget     *recv_progress, *recv_log_view;
+    GtkWidget     *recv_transfer_bar;
+    GtkWidget     *recv_tor_badge;
     GtkTextBuffer *recv_log_buf;
 
     /* Send page */
@@ -245,6 +303,7 @@ typedef struct {
     GtkWidget     *send_addr_entry;
     GtkWidget     *send_password_entry;
     GtkWidget     *send_btn, *send_progress, *send_log_view;
+    GtkWidget     *send_transfer_bar;
     GtkWidget     *send_circuit_label;
     GtkWidget     *send_fileid_label;
     GtkTextBuffer *send_log_buf;
@@ -323,6 +382,7 @@ typedef struct {
     GtkWidget     *p2p_recv_addr_entry, *p2p_recv_password_entry;
     GtkWidget     *p2p_recv_btn;
     GtkWidget     *p2p_progress, *p2p_log_view;
+    GtkWidget     *p2p_transfer_bar;
     GtkTextBuffer *p2p_log_buf;
 
     /* Advanced page */

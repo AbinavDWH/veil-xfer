@@ -18,79 +18,326 @@
 
 #include "gui_page_share.h"
 #include "gui_helpers.h"
+#include "gui_primitives.h"
+#include "gui_widgets.h"
+#include "gui_drawer.h"
 #include "server.h"
 #include "filelist.h"
 #include "util.h"
 
 #include <dirent.h>
-#include <math.h>
 
-/* ── Helpers ───────────────────────────────────────────────── */
+/* Track selected paths for the Floating Selection Dock */
+static GHashTable *selected_paths = NULL;
 
-static GtkWidget *mkbtn(const char *label, const char *cls)
+static void ensure_selected_set(void)
 {
-    GtkWidget *b = gtk_button_new_with_label(label);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(b), cls);
-    return b;
+    if (!selected_paths)
+        selected_paths = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, NULL);
 }
 
-/* ── Server animation timer ────────────────────────────────── */
-
-static gboolean server_anim_tick(gpointer data)
+static void update_selection_dock(void)
 {
-    (void)data;
-    if (!app.share_server_badge) return G_SOURCE_REMOVE;
+    ensure_selected_set();
+    int total = 0;
+    pthread_mutex_lock(&app.file_mutex);
+    total = app.file_count;
+    pthread_mutex_unlock(&app.file_mutex);
 
-    app.server_anim_phase++;
-    double alpha = 0.5 + 0.5 *
-        sin((double)app.server_anim_phase * 0.15);
-
-    /* Pulse opacity on the badge */
-    gtk_widget_set_opacity(app.share_server_badge, alpha);
-
-    return G_SOURCE_CONTINUE;
-}
-
-static void start_server_animation(void)
-{
-    if (app.server_anim_timer) return;
-    app.server_anim_phase = 0;
-
-    /* Show starting badge */
-    if (app.share_server_badge) {
-        GtkStyleContext *sc =
-            gtk_widget_get_style_context(app.share_server_badge);
-        gtk_style_context_remove_class(sc, "server-active-badge");
-        gtk_style_context_add_class(sc, "server-starting-badge");
-        gtk_label_set_text(GTK_LABEL(app.share_server_badge),
-                           "  Starting...  ");
-        gtk_widget_set_opacity(app.share_server_badge, 1.0);
-    }
-
-    app.server_anim_timer = g_timeout_add(50,
-        server_anim_tick, NULL);
-}
-
-static void stop_server_animation(int show_active)
-{
-    if (app.server_anim_timer) {
-        g_source_remove(app.server_anim_timer);
-        app.server_anim_timer = 0;
-    }
-
-    if (app.share_server_badge) {
-        gtk_widget_set_opacity(app.share_server_badge, 1.0);
-        GtkStyleContext *sc =
-            gtk_widget_get_style_context(app.share_server_badge);
-        gtk_style_context_remove_class(sc, "server-starting-badge");
-
-        if (show_active) {
-            gtk_style_context_add_class(sc, "server-active-badge");
-            gtk_label_set_text(GTK_LABEL(app.share_server_badge),
-                               "  Server Active  ");
+    /* Prune stale selections not in queue */
+    GHashTableIter iter;
+    gpointer key;
+    GList *stale = NULL;
+    g_hash_table_iter_init(&iter, selected_paths);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        const char *kp = key;
+        int found = 0;
+        pthread_mutex_lock(&app.file_mutex);
+        for (int i = 0; i < app.file_count; i++) {
+            if (strcmp(app.files[i].path, kp) == 0) {
+                found = 1;
+                break;
+            }
         }
+        pthread_mutex_unlock(&app.file_mutex);
+        if (!found) stale = g_list_prepend(stale, g_strdup(kp));
     }
+    for (GList *l = stale; l; l = l->next) {
+        g_hash_table_remove(selected_paths, l->data);
+        g_free(l->data);
+    }
+    g_list_free(stale);
+
+    int sel_count = (int)g_hash_table_size(selected_paths);
+    vx_selection_dock_update(app.share_selection_dock, sel_count, total);
+}
+
+/* ── Hover-reveal delete button handlers ───────────────────── */
+
+static gboolean on_row_enter(GtkWidget *w, GdkEventCrossing *e, gpointer data)
+{
+    (void)w; (void)e;
+    GtkWidget *rev = data;
+    if (GTK_IS_REVEALER(rev))
+        gtk_revealer_set_reveal_child(GTK_REVEALER(rev), TRUE);
+    return FALSE;
+}
+
+static gboolean on_row_leave(GtkWidget *w, GdkEventCrossing *e, gpointer data)
+{
+    (void)w;
+    if (e->detail == GDK_NOTIFY_INFERIOR) return FALSE;
+    GtkWidget *rev = data;
+    if (GTK_IS_REVEALER(rev))
+        gtk_revealer_set_reveal_child(GTK_REVEALER(rev), FALSE);
+    return FALSE;
+}
+
+static void on_row_delete_clicked(GtkButton *b, gpointer data)
+{
+    (void)b;
+    const char *path = data;
+    if (!path) return;
+    ensure_selected_set();
+    g_hash_table_remove(selected_paths, path);
+    filelist_remove(path);
+    filelist_refresh_view();
+}
+
+static void on_row_check_toggled(GtkToggleButton *tb, gpointer data)
+{
+    const char *path = data;
+    if (!path) return;
+    ensure_selected_set();
+    if (gtk_toggle_button_get_active(tb))
+        g_hash_table_insert(selected_paths, g_strdup(path), GINT_TO_POINTER(1));
+    else
+        g_hash_table_remove(selected_paths, path);
+    update_selection_dock();
+}
+
+/* ── Queue Builders (List + Grid views) ────────────────────── */
+
+static GtkWidget *make_queue_list_row(const FileItem *fi)
+{
+    GtkWidget *eb = gtk_event_box_new();
+    gtk_widget_add_events(eb, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+    gtk_event_box_set_visible_window(GTK_EVENT_BOX(eb), TRUE);
+
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(row), "vx-queue-row");
+
+    char *path_copy = g_strdup(fi->path);
+    g_object_set_data_full(G_OBJECT(eb), "vx-path", path_copy, g_free);
+
+    /* Multi-select checkbox */
+    ensure_selected_set();
+    GtkWidget *chk = gtk_check_button_new();
+    gtk_toggle_button_set_active(
+        GTK_TOGGLE_BUTTON(chk),
+        g_hash_table_contains(selected_paths, fi->path));
+    g_signal_connect(chk, "toggled",
+                     G_CALLBACK(on_row_check_toggled), path_copy);
+    gtk_box_pack_start(GTK_BOX(row), chk, FALSE, FALSE, 0);
+
+    /* File-type icon */
+    GtkWidget *ic = gtk_image_new_from_icon_name(
+        vx_file_icon_name(fi->name, fi->is_dir),
+        GTK_ICON_SIZE_LARGE_TOOLBAR);
+    gtk_box_pack_start(GTK_BOX(row), ic, FALSE, FALSE, 0);
+
+    /* Name + chunk metadata */
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+    GtkWidget *name_lbl = gtk_label_new(fi->name);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(name_lbl), "vx-queue-name");
+    gtk_widget_set_halign(name_lbl, GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(name_lbl), PANGO_ELLIPSIZE_MIDDLE);
+
+    size_t chunks = (fi->size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    if (chunks == 0) chunks = 1;
+    char meta[128];
+    snprintf(meta, sizeof(meta), "%zu %s • 512KB AES-256-GCM",
+             chunks, chunks == 1 ? "chunk" : "chunks");
+    GtkWidget *meta_lbl = gtk_label_new(meta);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(meta_lbl), "vx-queue-meta");
+    gtk_widget_set_halign(meta_lbl, GTK_ALIGN_START);
+
+    gtk_box_pack_start(GTK_BOX(vbox), name_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), meta_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), vbox, TRUE, TRUE, 0);
+
+    /* Tabular file size */
+    char sz[64];
+    human_size(fi->size, sz, sizeof(sz));
+    GtkWidget *sz_lbl = gtk_label_new(sz);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(sz_lbl), "vx-queue-size");
+    gtk_widget_set_halign(sz_lbl, GTK_ALIGN_END);
+    gtk_widget_set_size_request(sz_lbl, 78, -1);
+    gtk_box_pack_start(GTK_BOX(row), sz_lbl, FALSE, FALSE, 4);
+
+    /* Individual Encryption Status Badge */
+    GtkWidget *badge = vx_crypto_badge_new(
+        app.server_running ? "Encrypted" : "Queued",
+        app.server_running ? VX_BADGE_GREEN : VX_BADGE_NEUTRAL);
+    gtk_box_pack_start(GTK_BOX(row), badge, FALSE, FALSE, 4);
+
+    /* Hover-reveal delete button */
+    GtkWidget *del_rev = gtk_revealer_new();
+    gtk_revealer_set_transition_type(
+        GTK_REVEALER(del_rev), GTK_REVEALER_TRANSITION_TYPE_CROSSFADE);
+    gtk_revealer_set_transition_duration(GTK_REVEALER(del_rev), 120);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(del_rev), FALSE);
+
+    GtkWidget *del_btn = gtk_button_new();
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(del_btn), "vx-row-del-btn");
+    gtk_widget_set_tooltip_text(del_btn, "Remove from queue");
+    gtk_container_add(GTK_CONTAINER(del_btn),
+        gtk_image_new_from_icon_name("window-close-symbolic",
+                                     GTK_ICON_SIZE_MENU));
+    g_signal_connect(del_btn, "clicked",
+                     G_CALLBACK(on_row_delete_clicked), path_copy);
+    gtk_container_add(GTK_CONTAINER(del_rev), del_btn);
+    gtk_box_pack_start(GTK_BOX(row), del_rev, FALSE, FALSE, 0);
+
+    gtk_container_add(GTK_CONTAINER(eb), row);
+    g_signal_connect(eb, "enter-notify-event",
+                     G_CALLBACK(on_row_enter), del_rev);
+    g_signal_connect(eb, "leave-notify-event",
+                     G_CALLBACK(on_row_leave), del_rev);
+    return eb;
+}
+
+static GtkWidget *make_queue_grid_tile(const FileItem *fi)
+{
+    GtkWidget *eb = gtk_event_box_new();
+    gtk_widget_add_events(eb, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+
+    GtkWidget *tile = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(tile), "vx-grid-tile");
+    gtk_widget_set_size_request(tile, 172, -1);
+
+    char *path_copy = g_strdup(fi->path);
+    g_object_set_data_full(G_OBJECT(eb), "vx-path", path_copy, g_free);
+
+    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    GtkWidget *ic = gtk_image_new_from_icon_name(
+        vx_file_icon_name(fi->name, fi->is_dir), GTK_ICON_SIZE_DND);
+    gtk_box_pack_start(GTK_BOX(top), ic, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(top), gtk_label_new(""), TRUE, TRUE, 0);
+
+    GtkWidget *del_rev = gtk_revealer_new();
+    gtk_revealer_set_transition_type(
+        GTK_REVEALER(del_rev), GTK_REVEALER_TRANSITION_TYPE_CROSSFADE);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(del_rev), FALSE);
+    GtkWidget *del_btn = gtk_button_new();
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(del_btn), "vx-row-del-btn");
+    gtk_container_add(GTK_CONTAINER(del_btn),
+        gtk_image_new_from_icon_name("window-close-symbolic",
+                                     GTK_ICON_SIZE_MENU));
+    g_signal_connect(del_btn, "clicked",
+                     G_CALLBACK(on_row_delete_clicked), path_copy);
+    gtk_container_add(GTK_CONTAINER(del_rev), del_btn);
+    gtk_box_pack_end(GTK_BOX(top), del_rev, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tile), top, FALSE, FALSE, 0);
+
+    GtkWidget *name_lbl = gtk_label_new(fi->name);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(name_lbl), "vx-queue-name");
+    gtk_widget_set_halign(name_lbl, GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(name_lbl), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(GTK_LABEL(name_lbl), 19);
+    gtk_box_pack_start(GTK_BOX(tile), name_lbl, FALSE, FALSE, 0);
+
+    GtkWidget *bot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    char sz[64];
+    human_size(fi->size, sz, sizeof(sz));
+    GtkWidget *sz_lbl = gtk_label_new(sz);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(sz_lbl), "vx-queue-size");
+    gtk_box_pack_start(GTK_BOX(bot), sz_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(bot),
+        vx_crypto_badge_new(
+            app.server_running ? "Encrypted" : "Queued",
+            app.server_running ? VX_BADGE_GREEN : VX_BADGE_NEUTRAL),
+        FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tile), bot, FALSE, FALSE, 0);
+
+    gtk_container_add(GTK_CONTAINER(eb), tile);
+    g_signal_connect(eb, "enter-notify-event",
+                     G_CALLBACK(on_row_enter), del_rev);
+    g_signal_connect(eb, "leave-notify-event",
+                     G_CALLBACK(on_row_leave), del_rev);
+    return eb;
+}
+
+static void clear_container(GtkWidget *container)
+{
+    GList *children = gtk_container_get_children(GTK_CONTAINER(container));
+    for (GList *l = children; l; l = l->next)
+        gtk_widget_destroy(GTK_WIDGET(l->data));
+    g_list_free(children);
+}
+
+void gui_share_refresh_queue(void)
+{
+    if (!app.share_queue_list || !app.share_grid_flow) return;
+
+    clear_container(app.share_queue_list);
+    clear_container(app.share_grid_flow);
+
+    size_t total_bytes = 0;
+    pthread_mutex_lock(&app.file_mutex);
+    int n = app.file_count;
+    for (int i = 0; i < n; i++) {
+        total_bytes += app.files[i].size;
+        gtk_container_add(GTK_CONTAINER(app.share_queue_list),
+                          make_queue_list_row(&app.files[i]));
+        gtk_container_add(GTK_CONTAINER(app.share_grid_flow),
+                          make_queue_grid_tile(&app.files[i]));
+    }
+    pthread_mutex_unlock(&app.file_mutex);
+
+    gtk_widget_show_all(app.share_queue_list);
+    gtk_widget_show_all(app.share_grid_flow);
+
+    if (app.share_queue_summary_lbl) {
+        char sz[64], sum[128];
+        human_size(total_bytes, sz, sizeof(sz));
+        snprintf(sum, sizeof(sum), "%d %s  •  %s total",
+                 n, n == 1 ? "file" : "files", sz);
+        gtk_label_set_text(GTK_LABEL(app.share_queue_summary_lbl), sum);
+    }
+
+    if (app.share_stage_stack) {
+        gtk_stack_set_visible_child_name(
+            GTK_STACK(app.share_stage_stack),
+            n == 0 ? "empty" : "populated");
+    }
+    if (app.share_compact_drop_rev) {
+        gtk_revealer_set_reveal_child(
+            GTK_REVEALER(app.share_compact_drop_rev), n > 0);
+    }
+
+    update_selection_dock();
+}
+
+void gui_share_sync_server_state(int running)
+{
+    if (app.share_server_pill) {
+        vx_server_pill_set_state(app.share_server_pill,
+            running ? VX_SERVER_LIVE : VX_SERVER_IDLE);
+    }
+    if (app.share_status_box)
+        gtk_widget_set_visible(app.share_status_box, running ? TRUE : FALSE);
+    gui_share_refresh_queue();
 }
 
 /* ── Callbacks ─────────────────────────────────────────────── */
@@ -103,12 +350,10 @@ static void on_add_files(GtkButton *b, gpointer u)
         GTK_FILE_CHOOSER_ACTION_OPEN,
         "_Cancel", GTK_RESPONSE_CANCEL,
         "_Add", GTK_RESPONSE_ACCEPT, NULL);
-    gtk_file_chooser_set_select_multiple(
-        GTK_FILE_CHOOSER(d), TRUE);
+    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(d), TRUE);
 
     if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_ACCEPT) {
-        GSList *files = gtk_file_chooser_get_filenames(
-            GTK_FILE_CHOOSER(d));
+        GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(d));
         for (GSList *l = files; l; l = l->next) {
             filelist_add((char *)l->data);
             g_free(l->data);
@@ -129,8 +374,7 @@ static void on_add_folder(GtkButton *b, gpointer u)
         "_Add", GTK_RESPONSE_ACCEPT, NULL);
 
     if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_ACCEPT) {
-        char *f = gtk_file_chooser_get_filename(
-            GTK_FILE_CHOOSER(d));
+        char *f = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));
         if (f) {
             filelist_add_dir(f);
             g_free(f);
@@ -140,78 +384,16 @@ static void on_add_folder(GtkButton *b, gpointer u)
     gtk_widget_destroy(d);
 }
 
-static void on_remove(GtkButton *b, gpointer u)
+static void on_paste_clipboard(GtkButton *b, gpointer u)
 {
     (void)b; (void)u;
-    GtkTreeSelection *sel = gtk_tree_view_get_selection(
-        GTK_TREE_VIEW(app.share_file_list));
-    GtkTreeModel *model;
-    GtkTreeIter iter;
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    int added = 0;
 
-    if (gtk_tree_selection_get_selected(sel, &model, &iter)) {
-        char *path = NULL;
-        gtk_tree_model_get(model, &iter, COL_PATH, &path, -1);
-        if (path) {
-            filelist_remove(path);
-            g_free(path);
-        }
-        filelist_refresh_view();
-    }
-}
-
-static void on_clear(GtkButton *b, gpointer u)
-{
-    (void)b; (void)u;
-    filelist_clear();
-    filelist_refresh_view();
-}
-
-static void on_start(GtkButton *b, gpointer u)
-{
-    (void)b; (void)u;
-
-    /* Show status box and start animation */
-    gtk_widget_show(app.share_status_box);
-    start_server_animation();
-
-    server_start(LOG_SHARE);
-    gtk_widget_set_sensitive(app.share_start_btn, FALSE);
-    gtk_widget_set_sensitive(app.share_stop_btn, TRUE);
-
-    /* After a short delay, switch to "active" (server is fast) */
-    /* We'll stop animation when address arrives via gui_helpers */
-}
-
-static void on_stop(GtkButton *b, gpointer u)
-{
-    (void)b; (void)u;
-    server_stop(LOG_SHARE);
-    stop_server_animation(0);
-    gtk_widget_set_sensitive(app.share_start_btn, TRUE);
-    gtk_widget_set_sensitive(app.share_stop_btn, FALSE);
-    gtk_widget_hide(app.share_status_box);
-}
-
-static void on_copy_addr(GtkButton *b, gpointer u)
-{
-    (void)b; (void)u;
-    const char *text = gtk_label_get_text(
-        GTK_LABEL(app.share_addr_label));
-    gtk_clipboard_set_text(
-        gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), text, -1);
-    gui_post_log(LOG_SHARE, "Address copied to clipboard");
-}
-
-static void on_drag_recv(GtkWidget *w, GdkDragContext *ctx,
-                         int x, int y,
-                         GtkSelectionData *data,
-                         guint info, guint t, gpointer u)
-{
-    (void)w; (void)x; (void)y; (void)info; (void)u;
-    char **uris = gtk_selection_data_get_uris(data);
+    char **uris = gtk_clipboard_wait_for_uris(cb);
     if (uris) {
-        for (int j = 0; uris[j]; j++) {
-            char *path = g_filename_from_uri(uris[j], NULL, NULL);
+        for (int i = 0; uris[i]; i++) {
+            char *path = g_filename_from_uri(uris[i], NULL, NULL);
             if (path) {
                 struct stat st;
                 if (stat(path, &st) == 0) {
@@ -219,133 +401,344 @@ static void on_drag_recv(GtkWidget *w, GdkDragContext *ctx,
                         filelist_add_dir(path);
                     else
                         filelist_add(path);
+                    added++;
                 }
                 g_free(path);
             }
         }
         g_strfreev(uris);
-        filelist_refresh_view();
+    } else {
+        char *text = gtk_clipboard_wait_for_text(cb);
+        if (text && *text) {
+            char **lines = g_strsplit(text, "\n", -1);
+            for (int i = 0; lines[i]; i++) {
+                char *p = g_strstrip(lines[i]);
+                if (!p || !*p) continue;
+                char *resolved = g_str_has_prefix(p, "file://")
+                    ? g_filename_from_uri(p, NULL, NULL)
+                    : g_strdup(p);
+                if (resolved) {
+                    struct stat st;
+                    if (stat(resolved, &st) == 0) {
+                        if (S_ISDIR(st.st_mode))
+                            filelist_add_dir(resolved);
+                        else
+                            filelist_add(resolved);
+                        added++;
+                    }
+                    g_free(resolved);
+                }
+            }
+            g_strfreev(lines);
+        }
+        g_free(text);
     }
-    gtk_drag_finish(ctx, TRUE, FALSE, t);
+
+    if (added > 0) {
+        filelist_refresh_view();
+        gui_post_log(LOG_SHARE, "Added %d item(s) from clipboard", added);
+    } else {
+        gui_post_log(LOG_SHARE, "No valid local file paths found on clipboard");
+    }
 }
 
-/* ── Build page ────────────────────────────────────────────── */
+static void on_open_qr(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    gui_drawer_select_tab(1);
+}
+
+static void on_import_vault(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    mkdir_p(VAULT_DIR, 0700);
+    GtkWidget *d = gtk_file_chooser_dialog_new(
+        "Import Encrypted File from Vault",
+        GTK_WINDOW(app.window),
+        GTK_FILE_CHOOSER_ACTION_OPEN,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Import", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(d), VAULT_DIR);
+    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(d), TRUE);
+
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_ACCEPT) {
+        GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(d));
+        for (GSList *l = files; l; l = l->next) {
+            filelist_add((char *)l->data);
+            g_free(l->data);
+        }
+        g_slist_free(files);
+        filelist_refresh_view();
+        gui_post_log(LOG_SHARE, "Imported encrypted file(s) from Vault");
+    }
+    gtk_widget_destroy(d);
+}
+
+static void on_remove(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    ensure_selected_set();
+
+    if (g_hash_table_size(selected_paths) > 0) {
+        GList *keys = g_hash_table_get_keys(selected_paths);
+        for (GList *l = keys; l; l = l->next)
+            filelist_remove((const char *)l->data);
+        g_list_free(keys);
+        g_hash_table_remove_all(selected_paths);
+        filelist_refresh_view();
+        return;
+    }
+
+    /* Fallback: remove last item if none explicitly checked */
+    char last_path[4096] = {0};
+    pthread_mutex_lock(&app.file_mutex);
+    if (app.file_count > 0)
+        strncpy(last_path, app.files[app.file_count - 1].path,
+                sizeof(last_path) - 1);
+    pthread_mutex_unlock(&app.file_mutex);
+    if (last_path[0]) {
+        filelist_remove(last_path);
+        filelist_refresh_view();
+    }
+}
+
+static void on_clear(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    ensure_selected_set();
+    g_hash_table_remove_all(selected_paths);
+    filelist_clear();
+    filelist_refresh_view();
+}
+
+static void on_start(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    vx_server_pill_set_state(app.share_server_pill, VX_SERVER_STARTING);
+    vx_transfer_bar_update(app.share_transfer_bar, 0.15,
+                           "AES-256-GCM • Initializing server...",
+                           "Starting", NULL);
+    gui_drawer_update_transfer(LOG_SHARE, 0.15,
+                               "AES-256-GCM • Initializing server...",
+                               "Starting");
+    gtk_widget_show(app.share_status_box);
+
+    if (server_start(LOG_SHARE) != 0) {
+        vx_server_pill_set_state(app.share_server_pill, VX_SERVER_IDLE);
+        gtk_widget_hide(app.share_status_box);
+        vx_transfer_bar_update(app.share_transfer_bar, 0.0,
+                               "AES-256-GCM • Start failed",
+                               "Idle", NULL);
+        return;
+    }
+
+    if (app.share_start_btn) gtk_widget_set_sensitive(app.share_start_btn, FALSE);
+    if (app.share_stop_btn)  gtk_widget_set_sensitive(app.share_stop_btn, TRUE);
+    vx_transfer_bar_update(app.share_transfer_bar, 1.0,
+                           "AES-256-GCM • Server ready", "Online", NULL);
+    gui_share_refresh_queue();
+}
+
+static void on_stop(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    server_stop(LOG_SHARE);
+    vx_server_pill_set_state(app.share_server_pill, VX_SERVER_IDLE);
+    if (app.share_start_btn) gtk_widget_set_sensitive(app.share_start_btn, TRUE);
+    if (app.share_stop_btn)  gtk_widget_set_sensitive(app.share_stop_btn, FALSE);
+    gtk_widget_hide(app.share_status_box);
+    vx_transfer_bar_update(app.share_transfer_bar, 0.0,
+                           "AES-256-GCM • Ready", "0.0 MB/s", NULL);
+    gui_share_refresh_queue();
+}
+
+static void on_copy_addr(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    const char *text = gtk_label_get_text(GTK_LABEL(app.share_addr_label));
+    if (text && *text) {
+        gtk_clipboard_set_text(
+            gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), text, -1);
+        vx_server_pill_flash_copied(app.share_server_pill);
+        vx_copy_cap_flash(app.share_copy_btn);
+        gui_post_log(LOG_SHARE, "Share link copied to clipboard");
+    }
+}
+
+static void on_drop_uris(char **uris, gpointer u)
+{
+    (void)u;
+    for (int j = 0; uris[j]; j++) {
+        char *path = g_filename_from_uri(uris[j], NULL, NULL);
+        if (path) {
+            struct stat st;
+            if (stat(path, &st) == 0) {
+                if (S_ISDIR(st.st_mode))
+                    filelist_add_dir(path);
+                else
+                    filelist_add(path);
+            }
+            g_free(path);
+        }
+    }
+    filelist_refresh_view();
+}
+
+static void set_view_mode(int mode)
+{
+    app.share_view_mode = mode;
+    gtk_stack_set_visible_child_name(
+        GTK_STACK(app.share_queue_mode_stack),
+        mode == 0 ? "list" : "grid");
+
+    GtkStyleContext *lsc =
+        gtk_widget_get_style_context(app.share_list_toggle_btn);
+    GtkStyleContext *gsc =
+        gtk_widget_get_style_context(app.share_grid_toggle_btn);
+    if (mode == 0) {
+        gtk_style_context_add_class(lsc, "view-toggle-btn-active");
+        gtk_style_context_remove_class(gsc, "view-toggle-btn-active");
+    } else {
+        gtk_style_context_add_class(gsc, "view-toggle-btn-active");
+        gtk_style_context_remove_class(lsc, "view-toggle-btn-active");
+    }
+}
+
+static void on_view_list(GtkButton *b, gpointer u)
+{ (void)b; (void)u; set_view_mode(0); }
+static void on_view_grid(GtkButton *b, gpointer u)
+{ (void)b; (void)u; set_view_mode(1); }
+
+/* ── Build Adaptive Share Workspace ────────────────────────── */
 
 GtkWidget *gui_build_share_page(void)
 {
-    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_container_set_border_width(GTK_CONTAINER(page), 20);
+    ensure_selected_set();
 
-    /* ── Header ──────────────────────────────────────────── */
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<b>Share Files</b>");
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(title), "sec-title");
-    gtk_widget_set_halign(title, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(page), title, FALSE, FALSE, 0);
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_widget_set_margin_start(page, 24);
+    gtk_widget_set_margin_end(page, 24);
+    gtk_widget_set_margin_top(page, 20);
+    gtk_widget_set_margin_bottom(page, 18);
 
-    GtkWidget *sub = gtk_label_new(
-        "End-to-end encrypted file sharing with "
-        "distributed storage");
+    /* View mode toggle (List vs Grid) in header trailing slot */
+    GtkWidget *view_grp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(sub), "page-subtitle");
-    gtk_widget_set_halign(sub, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(page), sub, FALSE, FALSE, 0);
+        gtk_widget_get_style_context(view_grp), "view-toggle-group");
 
-    /* ── Status bar (Server Active + address) ────────────── */
-    app.share_status_box = gtk_box_new(
-        GTK_ORIENTATION_HORIZONTAL, 10);
+    app.share_list_toggle_btn = gtk_button_new();
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(app.share_status_box),
-        "status-bar");
+        gtk_widget_get_style_context(app.share_list_toggle_btn),
+        "view-toggle-btn");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.share_list_toggle_btn),
+        "view-toggle-btn-active");
+    gtk_container_add(GTK_CONTAINER(app.share_list_toggle_btn),
+        gtk_image_new_from_icon_name("view-list-symbolic", GTK_ICON_SIZE_MENU));
+    gtk_widget_set_tooltip_text(app.share_list_toggle_btn, "List View");
+    g_signal_connect(app.share_list_toggle_btn, "clicked",
+                     G_CALLBACK(on_view_list), NULL);
+
+    app.share_grid_toggle_btn = gtk_button_new();
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.share_grid_toggle_btn),
+        "view-toggle-btn");
+    gtk_container_add(GTK_CONTAINER(app.share_grid_toggle_btn),
+        gtk_image_new_from_icon_name("view-grid-symbolic", GTK_ICON_SIZE_MENU));
+    gtk_widget_set_tooltip_text(app.share_grid_toggle_btn, "Grid View");
+    g_signal_connect(app.share_grid_toggle_btn, "clicked",
+                     G_CALLBACK(on_view_grid), NULL);
+
+    gtk_box_pack_start(GTK_BOX(view_grp),
+                       app.share_list_toggle_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(view_grp),
+                       app.share_grid_toggle_btn, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(page),
+        vx_page_header_new(
+            "Share Files",
+            "End-to-end encrypted file sharing with distributed storage",
+            view_grp),
+        FALSE, FALSE, 0);
+
+    /* Compound Toolbar: Recessed Stone Bezel | 18px Frosted Floating Dock */
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+
+    VxSplitAddCallbacks add_cbs = {
+        .on_add_files       = G_CALLBACK(on_add_files),
+        .on_add_folder      = G_CALLBACK(on_add_folder),
+        .on_paste_clipboard = G_CALLBACK(on_paste_clipboard),
+        .on_import_vault    = G_CALLBACK(on_import_vault),
+        .user_data          = NULL
+    };
+    app.share_add_btn = vx_split_add_button_new(&add_cbs);
+    gtk_widget_set_valign(app.share_add_btn, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(toolbar), app.share_add_btn, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(toolbar), gtk_label_new(""), TRUE, TRUE, 0);
+
+    VxServerPillCallbacks pill_cbs = {
+        .on_start  = G_CALLBACK(on_start),
+        .on_copy   = G_CALLBACK(on_copy_addr),
+        .on_qr     = G_CALLBACK(on_open_qr),
+        .on_stop   = G_CALLBACK(on_stop),
+        .user_data = NULL
+    };
+    app.share_server_pill = vx_server_pill_new(&pill_cbs);
+    gtk_widget_set_valign(app.share_server_pill, GTK_ALIGN_CENTER);
+    gtk_box_pack_end(GTK_BOX(toolbar),
+                     app.share_server_pill, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(page), toolbar, FALSE, FALSE, 0);
+
+    /* Live Status Bar (revealed when server is active) */
+    app.share_status_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.share_status_box), "status-bar");
     gtk_widget_set_no_show_all(app.share_status_box, TRUE);
 
-    /* Server Active badge */
-    app.share_server_badge = gtk_label_new("  Server Active  ");
+    app.share_server_badge = gtk_label_new("Server Active");
     gtk_style_context_add_class(
         gtk_widget_get_style_context(app.share_server_badge),
         "server-active-badge");
-    gtk_box_pack_start(GTK_BOX(app.share_status_box),
-        app.share_server_badge, FALSE, FALSE, 0);
-
-    /* Address label */
     app.share_addr_label = gtk_label_new("Offline");
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(app.share_addr_label),
-        "addr-lbl");
-    gtk_label_set_selectable(
-        GTK_LABEL(app.share_addr_label), TRUE);
-    gtk_box_pack_start(GTK_BOX(app.share_status_box),
-        app.share_addr_label, FALSE, FALSE, 0);
+        gtk_widget_get_style_context(app.share_addr_label), "addr-lbl");
+    gtk_label_set_selectable(GTK_LABEL(app.share_addr_label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(app.share_addr_label),
+                            PANGO_ELLIPSIZE_MIDDLE);
+    gtk_widget_set_hexpand(app.share_addr_label, TRUE);
 
-    /* Copy button */
-    app.share_copy_btn = mkbtn("Copy", "cp-btn");
-    g_signal_connect(app.share_copy_btn, "clicked",
-                     G_CALLBACK(on_copy_addr), NULL);
-    gtk_box_pack_start(GTK_BOX(app.share_status_box),
-        app.share_copy_btn, FALSE, FALSE, 0);
+    app.share_copy_btn = vx_copy_cap_new(
+        "Copy", FALSE, G_CALLBACK(on_copy_addr), NULL);
 
-    /* Spacer */
-    GtkWidget *st_spacer = gtk_label_new("");
-    gtk_widget_set_hexpand(st_spacer, TRUE);
-    gtk_box_pack_start(GTK_BOX(app.share_status_box),
-        st_spacer, TRUE, TRUE, 0);
-
-    /* Download count */
     app.share_dl_label = gtk_label_new("Downloads: 0");
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(app.share_dl_label),
-        "dl-label");
+        gtk_widget_get_style_context(app.share_dl_label), "dl-label");
+
+    gtk_box_pack_start(GTK_BOX(app.share_status_box),
+                       app.share_server_badge, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app.share_status_box),
+                       app.share_addr_label, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(app.share_status_box),
+                       app.share_copy_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(app.share_status_box),
-        app.share_dl_label, FALSE, FALSE, 0);
-
+                     app.share_dl_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(page),
-        app.share_status_box, FALSE, FALSE, 0);
+                       app.share_status_box, FALSE, FALSE, 0);
 
-    /* ── Drag-and-drop zone ──────────────────────────────── */
-    GtkWidget *file_area = gtk_box_new(
-        GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_set_vexpand(file_area, TRUE);
+    /* ── Adaptive Stage Overlay (Hero Dropzone <-> File Queue + Floating Dock) ── */
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_widget_set_vexpand(overlay, TRUE);
 
-    GtkTargetEntry targets[] = {{"text/uri-list", 0, 0}};
-    gtk_drag_dest_set(file_area, GTK_DEST_DEFAULT_ALL,
-                      targets, 1, GDK_ACTION_COPY);
-    g_signal_connect(file_area, "drag-data-received",
-                     G_CALLBACK(on_drag_recv), NULL);
+    app.share_stage_stack = gtk_stack_new();
+    gtk_stack_set_transition_type(
+        GTK_STACK(app.share_stage_stack),
+        GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+    gtk_stack_set_transition_duration(
+        GTK_STACK(app.share_stage_stack), 200);
 
-    /* Drag placeholder with cloud icon */
-    GtkWidget *drag_vbox = gtk_box_new(
-        GTK_ORIENTATION_VERTICAL, 4);
-    gtk_widget_set_valign(drag_vbox, GTK_ALIGN_CENTER);
-    gtk_widget_set_vexpand(drag_vbox, TRUE);
-
-    /* Cloud upload icon */
-    GtkWidget *cloud_icon = gtk_image_new_from_icon_name(
-        "folder-new-symbolic", GTK_ICON_SIZE_DIALOG);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(cloud_icon), "drag-icon");
-    gtk_box_pack_start(GTK_BOX(drag_vbox),
-        cloud_icon, FALSE, FALSE, 0);
-
-    app.share_drag_area = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(app.share_drag_area),
-        "Drop files here or use the buttons below");
-    gtk_label_set_justify(
-        GTK_LABEL(app.share_drag_area), GTK_JUSTIFY_CENTER);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(app.share_drag_area),
-        "drag-text");
-    gtk_box_pack_start(GTK_BOX(drag_vbox),
-        app.share_drag_area, FALSE, FALSE, 0);
-
-    GtkWidget *drag_sub = gtk_label_new(
-        "Supports folders and large files up to 50GB");
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(drag_sub), "drag-subtext");
-    gtk_box_pack_start(GTK_BOX(drag_vbox),
-        drag_sub, FALSE, FALSE, 0);
-
-    /* File list tree view */
+    /* Backing GtkListStore kept synchronized by filelist.c */
     app.share_store = gtk_list_store_new(
         NUM_COLS,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
@@ -353,128 +746,169 @@ GtkWidget *gui_build_share_page(void)
     app.share_file_list = gtk_tree_view_new_with_model(
         GTK_TREE_MODEL(app.share_store));
     g_object_unref(app.share_store);
-
-    GtkCellRenderer *pix = gtk_cell_renderer_pixbuf_new();
-    gtk_tree_view_append_column(
-        GTK_TREE_VIEW(app.share_file_list),
-        gtk_tree_view_column_new_with_attributes(
-            "", pix, "icon-name", COL_ICON, NULL));
-
-    GtkCellRenderer *txt = gtk_cell_renderer_text_new();
-    GtkTreeViewColumn *name_col =
-        gtk_tree_view_column_new_with_attributes(
-            "Name", txt, "text", COL_NAME, NULL);
-    gtk_tree_view_column_set_expand(name_col, TRUE);
-    gtk_tree_view_append_column(
-        GTK_TREE_VIEW(app.share_file_list), name_col);
-
-    gtk_tree_view_append_column(
-        GTK_TREE_VIEW(app.share_file_list),
-        gtk_tree_view_column_new_with_attributes(
-            "Size", gtk_cell_renderer_text_new(),
-            "text", COL_SIZE, NULL));
-
     app.share_file_scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(
-        GTK_SCROLLED_WINDOW(app.share_file_scroll),
-        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
     gtk_container_add(GTK_CONTAINER(app.share_file_scroll),
                       app.share_file_list);
-    gtk_widget_set_vexpand(app.share_file_scroll, TRUE);
-    gtk_widget_set_no_show_all(app.share_file_scroll, TRUE);
 
-    gtk_box_pack_start(GTK_BOX(file_area),
-                       drag_vbox, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(file_area),
-                       app.share_file_scroll, TRUE, TRUE, 0);
+    /* ── Empty State: Centered Magnetic Dropzone ─────────── */
+    GtkWidget *hero_inner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_valign(hero_inner, GTK_ALIGN_CENTER);
+    gtk_widget_set_halign(hero_inner, GTK_ALIGN_CENTER);
+
+    GtkWidget *icon_wrap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(file_area), "drag-zone");
-    gtk_box_pack_start(GTK_BOX(page), file_area, TRUE, TRUE, 0);
+        gtk_widget_get_style_context(icon_wrap), "vx-drop-icon-wrap");
+    gtk_widget_set_halign(icon_wrap, GTK_ALIGN_CENTER);
+    GtkWidget *up_icon = gtk_image_new_from_icon_name(
+        "folder-new-symbolic", GTK_ICON_SIZE_DIALOG);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(up_icon), "vx-drop-icon");
+    gtk_container_add(GTK_CONTAINER(icon_wrap), up_icon);
+    gtk_box_pack_start(GTK_BOX(hero_inner), icon_wrap, FALSE, FALSE, 2);
 
-    /* ── Button bar ──────────────────────────────────────── */
-    GtkWidget *btn_bar = gtk_box_new(
-        GTK_ORIENTATION_HORIZONTAL, 4);
+    app.share_drag_area = gtk_label_new(
+        "Drop files or folders to encrypt & share");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.share_drag_area), "vx-drop-title");
+    gtk_box_pack_start(GTK_BOX(hero_inner),
+                       app.share_drag_area, FALSE, FALSE, 0);
 
-    app.share_add_btn = mkbtn(
-        "+ Add Files", "sec-btn");
-    app.share_add_folder_btn = mkbtn(
-        "+ Add Folder", "sec-btn");
-    app.share_remove_btn = mkbtn("Remove", "sec-btn");
-    app.share_clear_btn = mkbtn("Clear", "sec-btn");
+    GtkWidget *hero_sub = gtk_label_new(
+        "Supports folders and large files up to 50GB — encrypted locally before transfer");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(hero_sub), "vx-drop-sub");
+    gtk_box_pack_start(GTK_BOX(hero_inner), hero_sub, FALSE, FALSE, 0);
 
-    g_signal_connect(app.share_add_btn, "clicked",
-                     G_CALLBACK(on_add_files), NULL);
-    g_signal_connect(app.share_add_folder_btn, "clicked",
-                     G_CALLBACK(on_add_folder), NULL);
-    g_signal_connect(app.share_remove_btn, "clicked",
-                     G_CALLBACK(on_remove), NULL);
-    g_signal_connect(app.share_clear_btn, "clicked",
-                     G_CALLBACK(on_clear), NULL);
+    /* Strict color semantics: Tactile White Cap so Start Sharing (Forest Green) stays sole filled CTA */
+    GtkWidget *hero_pick = vx_icon_btn_new(
+        "list-add-symbolic", "Select Files", "vx-cap-white");
+    gtk_widget_set_halign(hero_pick, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(hero_pick, "Browse files to add to encrypted share queue");
+    g_signal_connect(hero_pick, "clicked", G_CALLBACK(on_add_files), NULL);
+    gtk_box_pack_start(GTK_BOX(hero_inner), hero_pick, FALSE, FALSE, 8);
 
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.share_add_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.share_add_folder_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.share_remove_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.share_clear_btn, FALSE, FALSE, 0);
+    GtkWidget *hero_drop = vx_magnetic_dropzone_new(
+        hero_inner, FALSE, on_drop_uris, NULL);
+    gtk_stack_add_named(GTK_STACK(app.share_stage_stack), hero_drop, "empty");
 
-    /* Spacer */
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       gtk_label_new(""), TRUE, TRUE, 0);
+    /* ── Populated State: Compact Top Ribbon + Queue ─────── */
+    GtkWidget *pop_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 
-    /* Start / Stop buttons with icons */
-    app.share_start_btn = mkbtn(
-        "Start Server", "act-btn");
-    app.share_stop_btn = mkbtn(
-        "Stop", "stop-btn");
-    gtk_widget_set_sensitive(app.share_stop_btn, FALSE);
+    app.share_compact_drop_rev = gtk_revealer_new();
+    gtk_revealer_set_transition_type(
+        GTK_REVEALER(app.share_compact_drop_rev),
+        GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+    gtk_revealer_set_transition_duration(
+        GTK_REVEALER(app.share_compact_drop_rev), 220);
 
-    g_signal_connect(app.share_start_btn, "clicked",
-                     G_CALLBACK(on_start), NULL);
-    g_signal_connect(app.share_stop_btn, "clicked",
-                     G_CALLBACK(on_stop), NULL);
+    GtkWidget *ribbon_inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *r_icon = gtk_image_new_from_icon_name(
+        "list-add-symbolic", GTK_ICON_SIZE_MENU);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(r_icon), "vx-drop-icon");
+    GtkWidget *r_lbl = gtk_label_new(
+        "Drop more files or folders here to add to the encrypted queue");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(r_lbl), "dim-text");
+    app.share_queue_summary_lbl = gtk_label_new("0 files");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.share_queue_summary_lbl),
+        "crypto-badge");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.share_queue_summary_lbl),
+        "crypto-badge-green");
 
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.share_start_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btn_bar),
-                       app.share_stop_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ribbon_inner), r_icon, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ribbon_inner), r_lbl, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(ribbon_inner),
+                     app.share_queue_summary_lbl, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(page), btn_bar, FALSE, FALSE, 0);
+    GtkWidget *compact_drop = vx_magnetic_dropzone_new(
+        ribbon_inner, TRUE, on_drop_uris, NULL);
+    gtk_container_add(GTK_CONTAINER(app.share_compact_drop_rev), compact_drop);
+    gtk_box_pack_start(GTK_BOX(pop_box),
+                       app.share_compact_drop_rev, FALSE, FALSE, 0);
 
-    /* ── Progress bar ────────────────────────────────────── */
-    app.share_progress = gtk_progress_bar_new();
-    gtk_box_pack_start(GTK_BOX(page),
-                       app.share_progress, FALSE, FALSE, 0);
+    /* Structured Queue Card */
+    GtkWidget *qcard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(qcard), "vx-queue-card");
+    gtk_widget_set_vexpand(qcard, TRUE);
 
-    /* ── Log area ────────────────────────────────────────── */
-    GtkWidget *log_scroll = gtk_scrolled_window_new(NULL, NULL);
+    GtkWidget *qhdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(qhdr), "vx-queue-header");
+    GtkWidget *qh_name = gtk_label_new("FILE QUEUE");
+    gtk_widget_set_halign(qh_name, GTK_ALIGN_START);
+    GtkWidget *qh_size = gtk_label_new("SIZE");
+    gtk_widget_set_size_request(qh_size, 78, -1);
+    gtk_widget_set_halign(qh_size, GTK_ALIGN_END);
+    GtkWidget *qh_st = gtk_label_new("ENCRYPTION");
+    gtk_widget_set_size_request(qh_st, 96, -1);
+    gtk_widget_set_halign(qh_st, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(qhdr), qh_name, TRUE, TRUE, 28);
+    gtk_box_pack_start(GTK_BOX(qhdr), qh_size, FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(qhdr), qh_st, FALSE, FALSE, 18);
+    gtk_box_pack_start(GTK_BOX(qcard), qhdr, FALSE, FALSE, 0);
+
+    app.share_queue_mode_stack = gtk_stack_new();
+    gtk_stack_set_transition_type(
+        GTK_STACK(app.share_queue_mode_stack),
+        GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+    gtk_stack_set_transition_duration(
+        GTK_STACK(app.share_queue_mode_stack), 140);
+
+    /* List View */
+    GtkWidget *lscroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(lscroll), "vx-plain-scroll");
     gtk_scrolled_window_set_policy(
-        GTK_SCROLLED_WINDOW(log_scroll),
-        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_min_content_height(
-        GTK_SCROLLED_WINDOW(log_scroll), 120);
+        GTK_SCROLLED_WINDOW(lscroll),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    app.share_queue_list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(
+        GTK_LIST_BOX(app.share_queue_list), GTK_SELECTION_NONE);
+    gtk_container_add(GTK_CONTAINER(lscroll), app.share_queue_list);
+    gtk_stack_add_named(GTK_STACK(app.share_queue_mode_stack), lscroll, "list");
 
-    app.share_log_view = gtk_text_view_new();
-    gtk_text_view_set_editable(
-        GTK_TEXT_VIEW(app.share_log_view), FALSE);
-    gtk_text_view_set_cursor_visible(
-        GTK_TEXT_VIEW(app.share_log_view), FALSE);
-    gtk_text_view_set_wrap_mode(
-        GTK_TEXT_VIEW(app.share_log_view), GTK_WRAP_WORD_CHAR);
-    gtk_text_view_set_left_margin(
-        GTK_TEXT_VIEW(app.share_log_view), 6);
+    /* Grid View */
+    GtkWidget *gscroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(app.share_log_view),
-        "log-area");
+        gtk_widget_get_style_context(gscroll), "vx-plain-scroll");
+    gtk_scrolled_window_set_policy(
+        GTK_SCROLLED_WINDOW(gscroll),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    app.share_grid_flow = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(
+        GTK_FLOW_BOX(app.share_grid_flow), GTK_SELECTION_NONE);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(app.share_grid_flow), 10);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(app.share_grid_flow), 10);
+    gtk_container_set_border_width(GTK_CONTAINER(app.share_grid_flow), 12);
+    gtk_container_add(GTK_CONTAINER(gscroll), app.share_grid_flow);
+    gtk_stack_add_named(GTK_STACK(app.share_queue_mode_stack), gscroll, "grid");
 
-    app.share_log_buf = gtk_text_view_get_buffer(
-        GTK_TEXT_VIEW(app.share_log_view));
-    gtk_container_add(GTK_CONTAINER(log_scroll),
-                      app.share_log_view);
+    gtk_widget_set_vexpand(app.share_queue_mode_stack, TRUE);
+    gtk_box_pack_start(GTK_BOX(qcard),
+                       app.share_queue_mode_stack, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(pop_box), qcard, TRUE, TRUE, 0);
+
+    gtk_stack_add_named(GTK_STACK(app.share_stage_stack), pop_box, "populated");
+    gtk_stack_set_visible_child_name(GTK_STACK(app.share_stage_stack), "empty");
+
+    gtk_container_add(GTK_CONTAINER(overlay), app.share_stage_stack);
+
+    /* Floating Selection Dock (slides up when files are queued/selected) */
+    app.share_selection_dock = vx_selection_dock_new(
+        G_CALLBACK(on_remove), G_CALLBACK(on_clear), NULL);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), app.share_selection_dock);
+
+    gtk_box_pack_start(GTK_BOX(page), overlay, TRUE, TRUE, 0);
+
+    /* Rich Transfer Progress Bar (Track D) */
+    app.share_progress = gtk_progress_bar_new(); /* kept for compatibility */
+    app.share_transfer_bar = vx_transfer_bar_new();
     gtk_box_pack_start(GTK_BOX(page),
-                       log_scroll, FALSE, FALSE, 0);
+                       app.share_transfer_bar, FALSE, FALSE, 0);
 
     return page;
 }

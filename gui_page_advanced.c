@@ -18,21 +18,13 @@
 
 #include "gui_page_advanced.h"
 #include "gui_helpers.h"
+#include "gui_primitives.h"
 #include "advanced_config.h"
 #include "util.h"
 
 #include <limits.h>
 
 /* ── Helpers ───────────────────────────────────────────────── */
-
-static GtkWidget *mkbtn(const char *label,
-                        const char *cls)
-{
-    GtkWidget *b = gtk_button_new_with_label(label);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(b), cls);
-    return b;
-}
 
 /* Parse an integer from a GTK entry.
    Returns 1 on success, 0 on failure (non-numeric).
@@ -390,39 +382,15 @@ static GtkWidget *make_setting_row(
 
 GtkWidget *gui_build_advanced_page(void)
 {
-    GtkWidget *page = gtk_box_new(
-        GTK_ORIENTATION_VERTICAL, 10);
-    gtk_container_set_border_width(
-        GTK_CONTAINER(page), 20);
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 20);
 
-    /* ── Header ─────────────────────────────── */
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title),
-        "<b>Advanced Configuration</b>");
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(title),
-        "sec-title");
-    gtk_widget_set_halign(title,
-        GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(page),
-        title, FALSE, FALSE, 0);
-
-    GtkWidget *sub = gtk_label_new(
-        "Fine-tune chunk distribution, "
-        "network retry behavior, and "
-        "parallelism settings. "
-        "Invalid inputs are "
-        "automatically clamped to "
-        "safe ranges.");
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(sub),
-        "page-subtitle");
-    gtk_widget_set_halign(sub,
-        GTK_ALIGN_START);
-    gtk_label_set_line_wrap(
-        GTK_LABEL(sub), TRUE);
-    gtk_box_pack_start(GTK_BOX(page),
-        sub, FALSE, FALSE, 0);
+        vx_page_header_new(
+            "Advanced Configuration",
+            "Fine-tune chunk distribution, network retry behavior, and parallelism settings.",
+            vx_crypto_badge_new("Safe Clamping", VX_BADGE_NEUTRAL)),
+        FALSE, FALSE, 0);
 
     /* ══ Section 1: Chunk Distribution ══════ */
 
@@ -568,64 +536,41 @@ GtkWidget *gui_build_advanced_page(void)
 
     /* ══ Section 3: Controls ════════════════ */
 
-    GtkWidget *btn_bar = gtk_box_new(
-        GTK_ORIENTATION_HORIZONTAL, 6);
+    /* Recessed Stone Bezel: Deep Ink Apply + Tactile White Reset */
+    GtkWidget *btn_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *adv_bezel = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(adv_bezel), "vx-bezel-group");
 
-    app.adv_apply_btn = mkbtn(
-        "Apply Settings", "act-btn");
+    app.adv_apply_btn = vx_icon_btn_new(
+        "emblem-ok-symbolic", "Apply Settings", "vx-cap-ink");
     g_signal_connect(app.adv_apply_btn,
         "clicked",
         G_CALLBACK(on_apply), NULL);
 
-    app.adv_reset_btn = mkbtn(
-        "Reset to Defaults", "sec-btn");
+    app.adv_reset_btn = vx_icon_btn_new(
+        "view-refresh-symbolic", "Reset to Defaults", "vx-cap-white");
     g_signal_connect(app.adv_reset_btn,
         "clicked",
         G_CALLBACK(on_reset), NULL);
 
-    gtk_box_pack_start(GTK_BOX(btn_bar),
+    gtk_box_pack_start(GTK_BOX(adv_bezel),
         app.adv_apply_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btn_bar),
+    gtk_box_pack_start(GTK_BOX(adv_bezel),
         app.adv_reset_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btn_bar),
+        adv_bezel, FALSE, FALSE, 0);
 
     gtk_box_pack_start(GTK_BOX(page),
         btn_bar, FALSE, FALSE, 4);
 
-    /* ══ Log View ═══════════════════════════ */
-
-    GtkWidget *log_scroll =
-        gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(
-        GTK_SCROLLED_WINDOW(log_scroll),
-        GTK_POLICY_AUTOMATIC,
-        GTK_POLICY_AUTOMATIC);
-
-    app.adv_log_view = gtk_text_view_new();
-    gtk_text_view_set_editable(
-        GTK_TEXT_VIEW(app.adv_log_view),
-        FALSE);
-    gtk_text_view_set_cursor_visible(
-        GTK_TEXT_VIEW(app.adv_log_view),
-        FALSE);
-    gtk_text_view_set_wrap_mode(
-        GTK_TEXT_VIEW(app.adv_log_view),
-        GTK_WRAP_WORD_CHAR);
-    gtk_text_view_set_left_margin(
-        GTK_TEXT_VIEW(app.adv_log_view), 6);
+    /* Wrap cleanly in borderless scroll (logs live in Telemetry Drawer) */
+    GtkWidget *outer = gtk_scrolled_window_new(NULL, NULL);
     gtk_style_context_add_class(
-        gtk_widget_get_style_context(
-            app.adv_log_view),
-        "log-area");
-
-    app.adv_log_buf =
-        gtk_text_view_get_buffer(
-            GTK_TEXT_VIEW(app.adv_log_view));
-    gtk_container_add(
-        GTK_CONTAINER(log_scroll),
-        app.adv_log_view);
-    gtk_widget_set_vexpand(log_scroll, TRUE);
-    gtk_box_pack_start(GTK_BOX(page),
-        log_scroll, TRUE, TRUE, 0);
-
-    return page;
+        gtk_widget_get_style_context(outer), "vx-plain-scroll");
+    gtk_scrolled_window_set_policy(
+        GTK_SCROLLED_WINDOW(outer),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(outer), page);
+    return outer;
 }

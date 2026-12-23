@@ -22,5 +22,7 @@
 #include "app.h"
 
 GtkWidget *gui_build_share_page(void);
+void       gui_share_refresh_queue(void);
+void       gui_share_sync_server_state(int running);
 
-#endif
+#endif /* GUI_PAGE_SHARE_H */

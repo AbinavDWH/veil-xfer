@@ -18,6 +18,7 @@
 
 #include "gui_page_p2p.h"
 #include "gui_helpers.h"
+#include "gui_primitives.h"
 #include "p2p.h"
 #include "util.h"
 
@@ -34,15 +35,6 @@ static int parse_int(const char *s, long lo, long hi, int *out)
         return 0;
     *out = (int)v;
     return 1;
-}
-
-static GtkWidget *mkbtn(const char *label,
-                        const char *cls)
-{
-    GtkWidget *b = gtk_button_new_with_label(label);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(b), cls);
-    return b;
 }
 
 /* ── Callbacks ─────────────────────────────────────────────── */
@@ -155,33 +147,15 @@ static void on_p2p_recv(GtkButton *b, gpointer u)
 
 GtkWidget *gui_build_p2p_page(void)
 {
-    GtkWidget *page = gtk_box_new(
-        GTK_ORIENTATION_VERTICAL, 10);
-    gtk_container_set_border_width(
-        GTK_CONTAINER(page), 20);
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 20);
 
-    /* ── Header ──────────────────────────────────── */
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title),
-        "<b>P2P Transfer</b>");
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(title),
-        "sec-title");
-    gtk_widget_set_halign(title, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(page),
-        title, FALSE, FALSE, 0);
-
-    GtkWidget *sub = gtk_label_new(
-        "Direct peer-to-peer encrypted file "
-        "transfer. No server needed \xe2\x80\x94 "
-        "one peer sends, the other receives.");
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(sub),
-        "page-subtitle");
-    gtk_widget_set_halign(sub, GTK_ALIGN_START);
-    gtk_label_set_line_wrap(GTK_LABEL(sub), TRUE);
-    gtk_box_pack_start(GTK_BOX(page),
-        sub, FALSE, FALSE, 0);
+        vx_page_header_new(
+            "P2P Transfer",
+            "Direct peer-to-peer encrypted file transfer. No central server needed.",
+            vx_crypto_badge_new("Direct E2EE", VX_BADGE_GREEN)),
+        FALSE, FALSE, 0);
     /* ── Send Section ─────────────────────────── */
     GtkWidget *send_hdr = gtk_label_new(NULL);
     gtk_label_set_markup(GTK_LABEL(send_hdr),
@@ -266,21 +240,29 @@ GtkWidget *gui_build_p2p_page(void)
     GtkWidget *send_btn_bar = gtk_box_new(
         GTK_ORIENTATION_HORIZONTAL, 6);
 
-    app.p2p_start_btn = mkbtn(
-        "Start P2P Server",
-        "act-btn");
+    /* Recessed stone bezel: Forest Green Start P2P + Crimson Stop */
+    GtkWidget *p2p_bezel = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(p2p_bezel), "vx-floating-dock");
+
+    app.p2p_start_btn = vx_icon_btn_new(
+        "media-playback-start-symbolic", "Start P2P Server", "vx-cap-green");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.p2p_start_btn), "vx-pill-inner-cap");
     g_signal_connect(app.p2p_start_btn, "clicked",
         G_CALLBACK(on_p2p_start), NULL);
 
-    app.p2p_stop_btn = mkbtn("Stop", "stop-btn");
+    app.p2p_stop_btn = vx_icon_btn_new(
+        "media-playback-stop-symbolic", "Stop", "vx-cap-crimson");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(app.p2p_stop_btn), "vx-pill-inner-cap");
     gtk_widget_set_sensitive(app.p2p_stop_btn, FALSE);
     g_signal_connect(app.p2p_stop_btn, "clicked",
         G_CALLBACK(on_p2p_stop), NULL);
 
-    gtk_box_pack_start(GTK_BOX(send_btn_bar),
-        app.p2p_start_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(send_btn_bar),
-        app.p2p_stop_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(p2p_bezel), app.p2p_start_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(p2p_bezel), app.p2p_stop_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(send_btn_bar), p2p_bezel, FALSE, FALSE, 0);
 
     /* Status label */
     app.p2p_send_status_label =
@@ -366,9 +348,9 @@ GtkWidget *gui_build_p2p_page(void)
         rg, FALSE, FALSE, 0);
 
     /* Receive button */
-    app.p2p_recv_btn = mkbtn(
-        "Receive & Decrypt",
-        "act-btn");
+    /* Deep Ink focal cap keeps 1 green crypto CTA per screen */
+    app.p2p_recv_btn = vx_icon_btn_new(
+        "document-save-symbolic", "Receive & Decrypt", "vx-cap-ink");
     g_signal_connect(app.p2p_recv_btn, "clicked",
         G_CALLBACK(on_p2p_recv), NULL);
     gtk_widget_set_halign(
@@ -376,41 +358,12 @@ GtkWidget *gui_build_p2p_page(void)
     gtk_box_pack_start(GTK_BOX(page),
         app.p2p_recv_btn, FALSE, FALSE, 4);
 
-    /* ── Progress + Log ──────────────────────── */
+    /* ── Progress + Log (logs live in Telemetry Drawer) ──── */
     app.p2p_progress = gtk_progress_bar_new();
+    app.p2p_transfer_bar = vx_transfer_bar_new();
+    gtk_box_pack_start(GTK_BOX(page), gtk_label_new(""), TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(page),
-        app.p2p_progress, FALSE, FALSE, 0);
-
-    GtkWidget *log_scroll =
-        gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(
-        GTK_SCROLLED_WINDOW(log_scroll),
-        GTK_POLICY_AUTOMATIC,
-        GTK_POLICY_AUTOMATIC);
-
-    app.p2p_log_view = gtk_text_view_new();
-    gtk_text_view_set_editable(
-        GTK_TEXT_VIEW(app.p2p_log_view), FALSE);
-    gtk_text_view_set_cursor_visible(
-        GTK_TEXT_VIEW(app.p2p_log_view), FALSE);
-    gtk_text_view_set_wrap_mode(
-        GTK_TEXT_VIEW(app.p2p_log_view),
-        GTK_WRAP_WORD_CHAR);
-    gtk_text_view_set_left_margin(
-        GTK_TEXT_VIEW(app.p2p_log_view), 6);
-    gtk_style_context_add_class(
-        gtk_widget_get_style_context(
-            app.p2p_log_view),
-        "log-area");
-
-    app.p2p_log_buf = gtk_text_view_get_buffer(
-        GTK_TEXT_VIEW(app.p2p_log_view));
-    gtk_container_add(
-        GTK_CONTAINER(log_scroll),
-        app.p2p_log_view);
-    gtk_widget_set_vexpand(log_scroll, TRUE);
-    gtk_box_pack_start(GTK_BOX(page),
-        log_scroll, TRUE, TRUE, 0);
+        app.p2p_transfer_bar, FALSE, FALSE, 0);
 
     return page;
 }
