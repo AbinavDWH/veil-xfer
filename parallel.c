@@ -21,9 +21,11 @@
 #include "util.h"
 #include "app.h"
 #include "advanced_config.h"
+#include "onion.h"
 
 #include <curl/curl.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <pthread.h>
 #include <time.h>
@@ -74,6 +76,13 @@
 #define PARALLEL_MAX_TOTAL \
     ((size_t)512 * 1024 * 1024)
 
+/* N-11: small control responses get small caps. */
+#define PARALLEL_LIST_MAX      (64 * 1024)
+#define PARALLEL_STATUS_MAX    4096
+/* N-12: never use more than this many Tor circuits for
+   a client transfer, regardless of the server list. */
+#define PARALLEL_MAX_PROXIES   16
+
 typedef struct {
     Buf    *buf;
     size_t  max;        /* 0 = 64 MiB default        */
@@ -110,14 +119,36 @@ static size_t p_write_cb(void *data, size_t size,
     return total;
 }
 
+static int extract_host_portion(const char *addr,
+                                char *out, size_t out_sz)
+{
+    if (!addr || !*addr || out_sz == 0) return -1;
+    size_t len = strlen(addr);
+    const char *colon = strrchr(addr, ':');
+    if (colon && colon != addr && colon[1] != '\0') {
+        int all_digits = 1;
+        for (const char *p = colon + 1; *p; p++) {
+            if (*p < '0' || *p > '9') {
+                all_digits = 0;
+                break;
+            }
+        }
+        if (all_digits)
+            len = (size_t)(colon - addr);
+    }
+    if (len == 0 || len >= out_sz) return -1;
+    memcpy(out, addr, len);
+    out[len] = '\0';
+    return 0;
+}
+
+/* N-03: only a full v3 onion hostname counts as .onion. */
 static int addr_is_onion(const char *host)
 {
-    if (!host) return 0;
-    const char *colon = strchr(host, ':');
-    size_t len = colon ? (size_t)(colon - host)
-                       : strlen(host);
-    return (len > 6 &&
-            strncmp(host + len - 6, ".onion", 6) == 0);
+    char hbuf[64];
+    if (extract_host_portion(host, hbuf, sizeof(hbuf)) != 0)
+        return 0;
+    return onion_is_valid_v3(hbuf);
 }
 
 /* T-20: fail closed.  A NULL or empty proxy string makes
@@ -378,7 +409,13 @@ static void curl_slot_reset(CurlSlot *slot)
 }
 
 /* ──────────────────────────────────────────────────────────────
- * GET SUB-SERVER LIST (unchanged)
+ * GET SUB-SERVER LIST
+ *
+ * N-10/N-13: every peer-supplied host:port is validated.
+ * Onion mode only accepts full v3 .onion hosts; direct/LAN
+ * mode only accepts the connected server's own host.  Ports
+ * must be strictly numeric and in range, overlong hosts are
+ * rejected (not truncated), and duplicate entries are dropped.
  * ────────────────────────────────────────────────────────────── */
 
 int parallel_get_server_list(
@@ -388,6 +425,15 @@ int parallel_get_server_list(
     int log_target)
 {
     memset(out, 0, sizeof(*out));
+    if (!server_addr) return 0;
+
+    int onion_mode = addr_is_onion(server_addr);
+    char main_host[512] = {0};
+
+    if (!onion_mode &&
+        extract_host_portion(server_addr, main_host,
+                             sizeof(main_host)) != 0)
+        return 0;
 
     char url[1024];
     snprintf(url, sizeof(url),
@@ -403,7 +449,10 @@ int parallel_get_server_list(
 
     Buf resp;
     buf_init(&resp);
-    PCurlCtx ctx = { .buf = &resp };
+    PCurlCtx ctx = {
+        .buf = &resp,
+        .max = PARALLEL_LIST_MAX,
+    };
 
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION,
@@ -439,11 +488,15 @@ int parallel_get_server_list(
 
     char *saveptr = NULL;
     char *line = strtok_r(copy, "\n", &saveptr);
+    int rejected = 0;
 
     while (line &&
            out->count < PARALLEL_MAX_SERVERS) {
         while (*line == ' ' || *line == '\t')
             line++;
+        size_t llen = strlen(line);
+        while (llen > 0 && line[llen - 1] == '\r')
+            line[--llen] = '\0';
         if (*line == '\0') {
             line = strtok_r(NULL, "\n",
                             &saveptr);
@@ -451,31 +504,80 @@ int parallel_get_server_list(
         }
 
         char *colon = strrchr(line, ':');
-        if (colon && colon != line) {
-            SubServerEntry *e =
-                &out->entries[out->count];
+        size_t hlen = (colon && colon != line)
+            ? (size_t)(colon - line) : 0;
 
-            size_t hlen =
-                (size_t)(colon - line);
-            if (hlen >= sizeof(e->host))
-                hlen = sizeof(e->host) - 1;
-            memcpy(e->host, line, hlen);
-            e->host[hlen] = '\0';
-            /* T-48: atoi overflow is UB and
-               accepted ports > 65535 */
-            char *pend;
-            long pv = strtol(colon + 1, &pend, 10);
-            e->port = (pend != colon + 1 &&
-                       pv >= 1 && pv <= 65535)
-                      ? (int)pv : 0;
-            e->active = 1;
+        char hbuf[512];
+        int port_ok = 0;
 
-            if (e->port > 0)
-                out->count++;
+        if (hlen > 0 && hlen < sizeof(hbuf)) {
+            memcpy(hbuf, line, hlen);
+            hbuf[hlen] = '\0';
+
+            const char *pp = colon + 1;
+            if (*pp) {
+                long pv = 0;
+                int digits = 0;
+                int bad = 0;
+                for (; *pp; pp++) {
+                    if (*pp < '0' || *pp > '9' ||
+                        ++digits > 5) {
+                        bad = 1;
+                        break;
+                    }
+                    pv = pv * 10 + (*pp - '0');
+                }
+                port_ok = !bad && pv >= 1 &&
+                          pv <= 65535;
+                if (port_ok) {
+                    int host_ok = onion_mode
+                        ? onion_is_valid_v3(hbuf)
+                        : (main_host[0] &&
+                           strcasecmp(hbuf,
+                                      main_host) == 0);
+                    int dup = 0;
+                    if (host_ok) {
+                        for (int j = 0;
+                             j < out->count; j++) {
+                            if (out->entries[j].port ==
+                                    (int)pv &&
+                                strcasecmp(
+                                    out->entries[j].host,
+                                    hbuf) == 0) {
+                                dup = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (host_ok && !dup) {
+                        SubServerEntry *e =
+                            &out->entries[out->count];
+                        memcpy(e->host, hbuf, hlen);
+                        e->host[hlen] = '\0';
+                        e->port = (int)pv;
+                        e->active = 1;
+                        out->count++;
+                    } else {
+                        rejected++;
+                    }
+                } else {
+                    rejected++;
+                }
+            } else {
+                rejected++;
+            }
+        } else {
+            rejected++;
         }
 
         line = strtok_r(NULL, "\n", &saveptr);
     }
+
+    if (rejected > 0)
+        gui_post_log(log_target,
+            "Ignored %d invalid sub-server "
+            "entr%s in /servers",
+            rejected, rejected == 1 ? "y" : "ies");
 
     free(copy);
     return out->count;
@@ -512,7 +614,10 @@ static int warmup_circuit(const char *proxy,
 
     Buf discard;
     buf_init(&discard);
-    PCurlCtx dctx = { .buf = &discard };
+    PCurlCtx dctx = {
+        .buf = &discard,
+        .max = PARALLEL_STATUS_MAX,
+    };
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION,
                      p_write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA,
@@ -582,6 +687,8 @@ int parallel_warmup_circuits(
         num_proxies);
 
     int n = num_proxies;
+    if (n > PARALLEL_MAX_PROXIES)
+        n = PARALLEL_MAX_PROXIES;
     WarmupArg *args = calloc((size_t)n,
                              sizeof(WarmupArg));
     pthread_t *threads = malloc(
@@ -766,7 +873,8 @@ static void *upload_worker(void *arg)
             Buf discard;
             buf_init(&discard);
             PCurlCtx dctx = {
-                .buf = &discard
+                .buf = &discard,
+                .max = PARALLEL_STATUS_MAX,
             };
             curl_easy_setopt(slot->handle,
                 CURLOPT_WRITEDATA, &dctx);
@@ -891,6 +999,9 @@ int parallel_upload_chunks(
         nthreads = servers->count *
                    MAX_CONN_PER_SERVER;
     if (nthreads < 1) nthreads = 1;
+    if (num_proxies > 0 &&
+        nthreads > PARALLEL_MAX_PROXIES)
+        nthreads = PARALLEL_MAX_PROXIES;
     if (num_proxies > 0 &&
         nthreads > num_proxies)
         nthreads = num_proxies;
@@ -1346,6 +1457,9 @@ int parallel_download_chunks(
         nthreads = 1;
 
     /* Cap at proxy count for .onion */
+    if (num_proxies > 0 &&
+        nthreads > PARALLEL_MAX_PROXIES)
+        nthreads = PARALLEL_MAX_PROXIES;
     if (num_proxies > 0 &&
         nthreads > num_proxies)
         nthreads = num_proxies;

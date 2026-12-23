@@ -58,8 +58,8 @@ static int rate_limit_check_and_count(const char *ip)
     pthread_mutex_lock(&rate_mutex);
     time_t now = time(NULL);
     int slot = -1, free_slot = -1;
-    int oldest = -1, oldest_any = 0;
-    time_t oldest_time = now + 1, oldest_any_time = now + 1;
+    int oldest = -1;
+    time_t oldest_time = now + 1;
 
     for (int i = 0; i < MAX_RATE_ENTRIES; i++) {
         if (rate_table[i].ip[0] &&
@@ -70,10 +70,6 @@ static int rate_limit_check_and_count(const char *ip)
         if (!rate_table[i].ip[0]) {
             if (free_slot < 0) free_slot = i;
             continue;
-        }
-        if (rate_table[i].last_fail < oldest_any_time) {
-            oldest_any_time = rate_table[i].last_fail;
-            oldest_any = i;
         }
         /* never evict an entry that is currently locked out */
         if (rate_table[i].lockout_until <= now &&
@@ -93,9 +89,13 @@ static int rate_limit_check_and_count(const char *ip)
             rate_table[slot].fail_count = 0;
             rate_table[slot].lockout_until = 0;
         }
+    } else if (free_slot < 0 && oldest < 0) {
+        /* N-14: table is full of locked entries; refuse
+           instead of evicting a lockout. */
+        pthread_mutex_unlock(&rate_mutex);
+        return -1;
     } else {
-        slot = (free_slot >= 0) ? free_slot :
-               (oldest >= 0) ? oldest : oldest_any;
+        slot = (free_slot >= 0) ? free_slot : oldest;
         memset(&rate_table[slot], 0, sizeof(RateEntry));
         strncpy(rate_table[slot].ip, ip, sizeof(rate_table[slot].ip) - 1);
     }
@@ -121,22 +121,6 @@ static void rate_limit_clear(const char *ip)
         }
     }
     pthread_mutex_unlock(&rate_mutex);
-}
-
-/* Unknown ids never reach the KDF, so they get no rate entry (keeps
-   bogus ids from evicting real entries). */
-static int stored_file_known(const char *fid)
-{
-    int found = 0;
-    pthread_mutex_lock(&app.stored_mutex);
-    for (int i = 0; i < app.stored_file_count; i++) {
-        if (strcmp(app.stored_files[i].file_id, fid) == 0) {
-            found = 1;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&app.stored_mutex);
-    return found;
 }
 
 /* ── Strict hex file ID validation ─────────────────────────── */
@@ -512,9 +496,10 @@ static enum MHD_Result main_handler(
         free(sc);
         *con_cls = NULL;
 
-        /* Rate limiting: per file_id, attempt counted before the KDF */
-        int counted = stored_file_known(file_id);
-        if (counted && rate_limit_check_and_count(file_id) != 0) {
+        /* Rate limiting: per file_id, attempt counted before the KDF.
+           N-05: applied uniformly to all IDs (known or not) with a
+           uniform KDF cost. */
+        if (rate_limit_check_and_count(file_id) != 0) {
             gui_post_log(LOG_SERVER, "Rate limited: %.16s...", file_id);
             secure_wipe(password, sizeof(password));
             const char *e = "{\"error\":\"rate_limited\"}\n";
@@ -537,7 +522,7 @@ static enum MHD_Result main_handler(
         secure_wipe(password, sizeof(password));
 
         if (rc == 0) {
-            if (counted) rate_limit_clear(file_id);
+            rate_limit_clear(file_id);
             char sz[64];
             human_size(response.len, sz, sizeof(sz));
             gui_post_log(LOG_SERVER, "Sending %s to client", sz);
@@ -609,6 +594,7 @@ static enum MHD_Result main_handler(
         Buf list;
         buf_init(&list);
         int listed = 0;
+        int list_oom = 0;
 
         pthread_mutex_lock(&app.subserver_mutex);
         for (int i = 0; i < app.num_sub_servers; i++) {
@@ -618,11 +604,27 @@ static enum MHD_Result main_handler(
             /* Only Tor addresses are ever listed (no LAN ip:port). */
             if (ss->tor_ready && ss->onion_addr[0]) {
                 snprintf(line, sizeof(line), "%s:80\n", ss->onion_addr);
-                buf_add(&list, line, strlen(line));
+                if (buf_add(&list, line, strlen(line)) != 0) {
+                    list_oom = 1;
+                    break;
+                }
                 listed++;
             }
         }
         pthread_mutex_unlock(&app.subserver_mutex);
+
+        if (list_oom) {
+            buf_free(&list);
+            const char *e = "{\"error\":\"out of memory\"}\n";
+            struct MHD_Response *r =
+                MHD_create_response_from_buffer(
+                    strlen(e), (void *)e, MHD_RESPMEM_PERSISTENT);
+            MHD_add_response_header(r, "Content-Type", "application/json");
+            add_security_headers(r);
+            enum MHD_Result rv = MHD_queue_response(conn, 500, r);
+            MHD_destroy_response(r);
+            return rv;
+        }
 
         if (listed == 0) {
             buf_free(&list);
@@ -813,9 +815,10 @@ static enum MHD_Result main_handler(
         free(sc);
         *con_cls = NULL;
 
-        /* Rate limiting: per file_id, attempt counted before the KDF */
-        int counted = stored_file_known(file_id);
-        if (counted && rate_limit_check_and_count(file_id) != 0) {
+        /* Rate limiting: per file_id, attempt counted before the KDF.
+           N-05: applied uniformly to all IDs (known or not) with a
+           uniform KDF cost. */
+        if (rate_limit_check_and_count(file_id) != 0) {
             gui_post_log(LOG_SERVER, "Rate limited: %.16s...", file_id);
             secure_wipe(password, sizeof(password));
             const char *e = "{\"error\":\"rate_limited\"}\n";
@@ -839,7 +842,7 @@ static enum MHD_Result main_handler(
         secure_wipe(password, sizeof(password));
 
         if (rc == 0) {
-            if (counted) rate_limit_clear(file_id);
+            rate_limit_clear(file_id);
             char sz[64];
             human_size(response.len, sz, sizeof(sz));
             gui_post_log(LOG_SERVER,

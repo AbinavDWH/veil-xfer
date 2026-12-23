@@ -663,6 +663,14 @@ int protocol_build_download(const char *file_id,
 
     if (!meta) {
         pthread_mutex_unlock(&app.stored_mutex);
+        /* N-05: perform the same password KDF as an existing ID so
+           unknown file IDs do not answer measurably faster. */
+        unsigned char dummy_key[AES_KEY_LEN];
+        unsigned char dummy_salt[SALT_LEN] = {0};
+        int drc = server_derive_key(password, dummy_salt, dummy_key);
+        secure_wipe(dummy_key, AES_KEY_LEN);
+        if (drc == PROTO_ERR_BUSY)
+            return PROTO_ERR_BUSY;
         gui_post_log(log_target,
             "File ID not found: %.16s...", file_id);
         return -1;
@@ -856,7 +864,11 @@ int protocol_parse_download(const unsigned char *d, size_t len,
     /* Version */
     if (p + 4 > len) return -1;
     uint32_t version = rd32(d + p); p += 4;
-    (void)version;
+    if (version != PROTO_VERSION) {
+        gui_post_log(log_target,
+            "Unsupported download version: %u", version);
+        return -1;
+    }
 
     /* Password salt */
     if (p + SALT_LEN > len) return -1;
@@ -875,20 +887,8 @@ int protocol_parse_download(const unsigned char *d, size_t len,
 
     /* Verify password */
     if (password_check_verifier(pwd_key, verify) != 0) {
-        unsigned char pwd_key_legacy[AES_KEY_LEN];
-        if (PKCS5_PBKDF2_HMAC(password, (int)strlen(password),
-                               salt, SALT_LEN, 100000,
-                               EVP_sha256(), AES_KEY_LEN,
-                               pwd_key_legacy) == 1 &&
-            password_check_verifier(pwd_key_legacy, verify) == 0) {
-            memcpy(pwd_key, pwd_key_legacy, AES_KEY_LEN);
-            secure_wipe(pwd_key_legacy, AES_KEY_LEN);
-            gui_post_log(log_target, "Password verified (legacy iterations)");
-        } else {
-            secure_wipe(pwd_key_legacy, AES_KEY_LEN);
-            gui_post_log(log_target, "WRONG PASSWORD");
-            goto cleanup;
-        }
+        gui_post_log(log_target, "WRONG PASSWORD");
+        goto cleanup;
     }
     gui_post_log(log_target, "Password verified");
 
@@ -1440,6 +1440,13 @@ int protocol_build_download_metadata(
 
     if (!meta) {
         pthread_mutex_unlock(&app.stored_mutex);
+        /* N-05: same dummy KDF as protocol_build_download. */
+        unsigned char dummy_key[AES_KEY_LEN];
+        unsigned char dummy_salt[SALT_LEN] = {0};
+        int drc = server_derive_key(password, dummy_salt, dummy_key);
+        secure_wipe(dummy_key, AES_KEY_LEN);
+        if (drc == PROTO_ERR_BUSY)
+            return PROTO_ERR_BUSY;
         gui_post_log(log_target,
             "File not found: %.16s...", file_id);
         return -1;

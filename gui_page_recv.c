@@ -21,6 +21,7 @@
 #include "client.h"
 #include "tor.h"
 #include "util.h"
+#include "onion.h"
 
 static GtkWidget *mkbtn(const char *label, const char *cls)
 {
@@ -60,7 +61,19 @@ static void on_fetch(GtkButton *b, gpointer u)
     }
 
     /* Warn if .onion but no Tor detected */
-    if (strstr(server, ".onion") != NULL) {
+    int recv_onion = 0;
+    {
+        const char *colon = strrchr(server, ':');
+        size_t slen = colon ? (size_t)(colon - server)
+                            : strlen(server);
+        if (slen == 62) {
+            char hbuf[63];
+            memcpy(hbuf, server, slen);
+            hbuf[slen] = '\0';
+            recv_onion = onion_is_valid_v3(hbuf);
+        }
+    }
+    if (recv_onion) {
         int tc = tor_active_count();
         if (tc == 0) {
             gui_post_log(LOG_RECV,

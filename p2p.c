@@ -1959,7 +1959,8 @@ static int p2p_distribute_chunks(
         Buf discard;
         buf_init(&discard);
         P2PCurlCtx dctx = {
-            .buf = &discard
+            .buf = &discard,
+            .max = 4096
         };
         curl_easy_setopt(c,
             CURLOPT_WRITEDATA, &dctx);
@@ -2792,11 +2793,15 @@ static int is_onion(const char *addr)
 {
     if (!addr)
         return 0;
-    const char *colon = strchr(addr, ':');
+    const char *colon = strrchr(addr, ':');
     size_t len = colon ?
         (size_t)(colon - addr) : strlen(addr);
-    return len > 6 &&
-        strncmp(addr + len - 6, ".onion", 6) == 0;
+    if (len != 62)
+        return 0;
+    char host[64];
+    memcpy(host, addr, len);
+    host[len] = '\0';
+    return onion_is_valid_v3(host);
 }
 
 static int p2p_find_socks_port(
@@ -3368,7 +3373,8 @@ static void *p2p_recv_thread(void *arg)
         }
 
         P2PCurlCtx ctx = {
-            .buf = &meta_resp
+            .buf = &meta_resp,
+            .max = 128 * 1024  /* metadata header */
         };
 
         curl_easy_setopt(c,
@@ -3608,7 +3614,10 @@ single_fallback:
 
         Buf resp;
         buf_init(&resp);
-        P2PCurlCtx ctx = { .buf = &resp };
+        P2PCurlCtx ctx = {
+            .buf = &resp,
+            .max = (size_t)512 * 1024 * 1024
+        };
 
         curl_easy_setopt(c,
             CURLOPT_URL, url);

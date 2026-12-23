@@ -21,6 +21,7 @@
 #include "util.h"
 #include "app.h"
 #include "advanced_config.h"
+#include "onion.h"
 
 #include <curl/curl.h>
 #include <string.h>
@@ -75,13 +76,22 @@ static size_t p_write_cb(void *data, size_t size,
     size_t total = size * nmemb;
     if (ctx->buf->len + total > (size_t)64 * 1024 * 1024)
         return 0;
-    buf_add(ctx->buf, data, total);
+    if (buf_add(ctx->buf, data, total) != 0)
+        return 0;
     return total;
 }
 
 static int addr_is_onion(const char *host)
 {
-    return (host && strstr(host, ".onion"));
+    if (!host) return 0;
+    const char *colon = strrchr(host, ':');
+    size_t len = colon ? (size_t)(colon - host)
+                       : strlen(host);
+    if (len != 62) return 0;
+    char hbuf[63];
+    memcpy(hbuf, host, len);
+    hbuf[len] = '\0';
+    return onion_is_valid_v3(hbuf);
 }
 
 /* ──────────────────────────────────────────────────────────────

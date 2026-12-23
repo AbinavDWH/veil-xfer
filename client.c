@@ -24,6 +24,7 @@
 #include "tor.h"
 #include "parallel.h"
 #include "tor_pool.h"
+#include "onion.h"
 
 #include <curl/curl.h>
 #include <openssl/rand.h>
@@ -32,7 +33,14 @@
 #include <netinet/in.h>
 #include <sys/time.h>
 
-typedef struct { Buf *buf; } CurlCtx;
+/* N-11: explicit per-request response caps (0 = 512 MiB default). */
+#define CLIENT_MAX_DOWNLOAD_RESPONSE ((size_t)512 * 1024 * 1024)
+#define CLIENT_MAX_META_RESPONSE      (128 * 1024)
+#define CLIENT_MAX_CONTROL_RESPONSE   (64 * 1024)
+/* N-12: cap client Tor circuits independently of /servers count. */
+#define CLIENT_MAX_TOR_POOL           16
+
+typedef struct { Buf *buf; size_t max; } CurlCtx;
 
 static size_t write_callback(void *data, size_t size, size_t nmemb, void *userp)
 {
@@ -40,9 +48,9 @@ static size_t write_callback(void *data, size_t size, size_t nmemb, void *userp)
     if (size != 0 && nmemb > SIZE_MAX / size)
         return 0;
     size_t total = size * nmemb;
-    if (ctx->buf->len + total < ctx->buf->len)
-        return 0;
-    if (ctx->buf->len + total > (size_t)512 * 1024 * 1024)
+    size_t cap = ctx->max ? ctx->max
+                          : CLIENT_MAX_DOWNLOAD_RESPONSE;
+    if (total > cap || ctx->buf->len > cap - total)
         return 0;
     if (buf_add(ctx->buf, data, total) != 0)   /* T-48 */
         return 0;
@@ -64,11 +72,14 @@ typedef struct {
 static int is_onion_address(const char *addr)
 {
     if (!addr) return 0;
-    const char *colon = strchr(addr, ':');
+    const char *colon = strrchr(addr, ':');
     size_t len = colon ? (size_t)(colon - addr)
                        : strlen(addr);
-    return (len > 6 &&
-            strncmp(addr + len - 6, ".onion", 6) == 0);
+    if (len != 62) return 0;
+    char host[64];
+    memcpy(host, addr, len);
+    host[len] = '\0';
+    return onion_is_valid_v3(host);
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -349,6 +360,8 @@ static void *upload_thread(void *arg)
                 "Starting Tor proxy pool...");
 
             int pool_count = nsrv;
+            if (pool_count > CLIENT_MAX_TOR_POOL)
+                pool_count = CLIENT_MAX_TOR_POOL;
             if (pool_count > TOR_POOL_MAX)
                 pool_count = TOR_POOL_MAX;
             if (pool_count < 4)
@@ -361,7 +374,7 @@ static void *upload_thread(void *arg)
                 num_pool_proxies =
                     tor_pool_get_all_proxies(
                         pool_proxies,
-                        TOR_POOL_MAX);
+                        CLIENT_MAX_TOR_POOL);
 
                 gui_post_log(LOG_SEND,
                     "\xE2\x9C\x93 %d "
@@ -601,7 +614,10 @@ static void *upload_thread(void *arg)
 
         Buf mresp;
         buf_init(&mresp);
-        CurlCtx mctx = { .buf = &mresp };
+        CurlCtx mctx = {
+            .buf = &mresp,
+            .max = CLIENT_MAX_CONTROL_RESPONSE,
+        };
 
         curl_easy_setopt(mc,
             CURLOPT_URL, meta_url);
@@ -764,7 +780,10 @@ static void *upload_thread(void *arg)
 
         Buf resp_buf;
         buf_init(&resp_buf);
-        CurlCtx cctx = { .buf = &resp_buf };
+        CurlCtx cctx = {
+            .buf = &resp_buf,
+            .max = CLIENT_MAX_CONTROL_RESPONSE,
+        };
         curl_easy_setopt(c,
             CURLOPT_WRITEFUNCTION,
             write_callback);
@@ -929,6 +948,8 @@ static void *download_thread(void *arg)
                 "Starting Tor proxy pool...");
 
             int pool_count = nsrv;
+            if (pool_count > CLIENT_MAX_TOR_POOL)
+                pool_count = CLIENT_MAX_TOR_POOL;
             if (pool_count > TOR_POOL_MAX)
                 pool_count = TOR_POOL_MAX;
             if (pool_count < 4)
@@ -941,7 +962,7 @@ static void *download_thread(void *arg)
                 num_pool_proxies =
                     tor_pool_get_all_proxies(
                         pool_proxies,
-                        TOR_POOL_MAX);
+                        CLIENT_MAX_TOR_POOL);
                 gui_post_log(LOG_RECV,
                     "\xE2\x9C\x93 %d circuits "
                     "ready",
@@ -1017,7 +1038,8 @@ static void *download_thread(void *arg)
             buf_free(&meta_resp);
             buf_init(&meta_resp);
             CurlCtx mctx = {
-                .buf = &meta_resp
+                .buf = &meta_resp,
+                .max = CLIENT_MAX_META_RESPONSE,
             };
 
             curl_easy_setopt(mc,
@@ -1299,7 +1321,10 @@ static void *download_thread(void *arg)
 
         Buf resp_buf;
         buf_init(&resp_buf);
-        CurlCtx cctx = { .buf = &resp_buf };
+        CurlCtx cctx = {
+            .buf = &resp_buf,
+            .max = CLIENT_MAX_DOWNLOAD_RESPONSE,
+        };
 
         curl_easy_setopt(c,
             CURLOPT_URL, url);
